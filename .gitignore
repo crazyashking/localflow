@@ -32,3 +32,10 @@ training/.venv/
 training/data/
 training/output/
 training/piper-sample-generator/
+
+# Agent instruction files. Local notes about how to work on this repo, which
+# say nothing a reader of the project needs and are not mine to publish for
+# whoever wrote them. These lived in .git/info/exclude, which is not committed,
+# so a second clone would not have ignored them.
+AGENTS.md
+CLAUDE.md
