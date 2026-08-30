@@ -15,7 +15,9 @@ Run:  .venv\\Scripts\\python.exe bench\\test_wake_modes.py
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -156,7 +158,27 @@ app._finish_wake_utterance("closed after silence")
 check("recording stopped", not app.recorder.recording)
 check("clip was queued", len(queued) == 1, f"({len(queued)})")
 
-# In silence mode the hotkey must still work as ordinary push-to-talk.
+# "silence" promises fully hands free, so the key must do nothing at all while a
+# wake utterance is running. It used to fall through to the push-to-talk release,
+# which stopped the recording and queued it, then left _wake_active set so the
+# endpointer closed an already stopped recorder and the next press was read as
+# "finish" rather than "start".
+app, queued = build(wake_end_mode="silence", wake_endpoint_silence=0.4)
+app.recorder._stream = object()
+app._on_wake()
+for _ in range(30):
+    app.recorder._callback(speech(), 1024, None, _Status())
+app._on_press()
+app._on_release()
+check("a hotkey tap cannot end a hands-free utterance", app.recorder.recording)
+check("and queues nothing", len(queued) == 0, f"({len(queued)})")
+check("and leaves the utterance still open", app._wake_active.is_set())
+check("and the detector still muted", app.wake.muted)
+app._finish_wake_utterance("closed after silence")
+check("silence still closes it afterwards", len(queued) == 1, f"({len(queued)})")
+
+# In silence mode the hotkey must still work as ordinary push-to-talk. Carries
+# on with the app above, which is now idle with one clip behind it.
 app._on_press()
 check("hotkey still starts push-to-talk when idle", app.recorder.recording)
 for _ in range(20):
@@ -228,6 +250,51 @@ app._on_wake()          # detector fires again mid-utterance
 check("a second detection cannot restart the recording",
       app.recorder._n_samples == started and app.recorder.recording)
 check("still exactly one utterance in flight", len(queued) == 0)
+
+# In "both" mode the hotkey and the silence timer end an utterance from
+# different threads, so they can reach the close together. Reading the flag and
+# then clearing it let both through: the second found the recorder already
+# stopped, took the empty branch, and reported "ready" over the "transcribing"
+# the first had set, dropping the overlay out of its decoding state while the
+# worker was still decoding. The barrier holds both threads at the check so the
+# interleaving happens on every run rather than once in a while.
+app, queued = build(wake_end_mode="both")
+states: list[str] = []
+app.on_status = lambda state, detail: states.append(state)
+app.recorder._stream = object()
+app._on_wake()
+for _ in range(30):
+    app.recorder._callback(speech(), 1024, None, _Status())
+states.clear()
+
+both_checked = threading.Barrier(2)
+real_is_set = app._wake_active.is_set
+seen = {"checks": 0}
+
+
+def gated_is_set() -> bool:
+    value = real_is_set()
+    seen["checks"] += 1
+    if seen["checks"] <= 2:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both_checked.wait(timeout=1.0)
+    return value
+
+
+app._wake_active.is_set = gated_is_set
+racers = [
+    threading.Thread(target=app._finish_wake_utterance, args=(reason,))
+    for reason in ("closed after silence", "ended by hotkey")
+]
+for racer in racers:
+    racer.start()
+for racer in racers:
+    racer.join(timeout=3)
+
+check("two threads closing one utterance queue it once",
+      len(queued) == 1, f"({len(queued)})")
+check("and report exactly one state change",
+      states == ["transcribing"], f"({states})")
 
 # --- naming a phrase ---------------------------------------------------------
 #

@@ -78,6 +78,10 @@ class DictationApp:
         # by voice, which is what makes the hotkey mean "finish this" instead
         # of "start a new one".
         self._wake_active = threading.Event()
+        # Held only across the test-and-clear in _finish_wake_utterance. An
+        # Event cannot do that in one step, and in "both" mode the hotkey and
+        # the silence timer run on different threads and can reach it together.
+        self._wake_lock = threading.Lock()
         self._swallow_release = False
         self._endpointer = SilenceEndpointer(
             silence_seconds=settings.wake_endpoint_silence
@@ -154,8 +158,16 @@ class DictationApp:
         # this the key would start a second recording on top of the first and
         # the wake word would be unusable for anyone who still uses the hotkey.
         if self._wake_active.is_set():
+            # The key-up belongs to this key-down whatever the mode decides to
+            # do with it, so it is swallowed either way. Setting this only on
+            # the modes that end an utterance left "silence" falling through to
+            # the push-to-talk release below, which stopped the recording that
+            # setting promises is hands free, queued it, and left _wake_active
+            # set behind it. From there the endpointer closed an already
+            # stopped recorder and the next press was read as "finish", so
+            # push-to-talk stayed broken until the silence timer ran out.
+            self._swallow_release = True
             if self.settings.wake_end_mode in ("both", "hotkey"):
-                self._swallow_release = True
                 self._finish_wake_utterance("ended by hotkey")
             return
 
@@ -232,10 +244,20 @@ class DictationApp:
         self._status("recording", detail)
 
     def _finish_wake_utterance(self, reason: str) -> None:
-        """Close a wake-started recording, whatever ended it."""
-        if not self._wake_active.is_set():
-            return
-        self._wake_active.clear()
+        """Close a wake-started recording, whatever ended it.
+
+        In "both" mode the two things that can end one live on different
+        threads, so the check and the clear are taken together. Reading the flag
+        and then clearing it let a hotkey tap landing on the same utterance as
+        the silence timer through both times: the second call found the recorder
+        already stopped, took the empty branch, and reported "ready" over the
+        "transcribing" the first had just set, so the overlay dropped out of its
+        decoding state while the worker was still decoding.
+        """
+        with self._wake_lock:
+            if not self._wake_active.is_set():
+                return
+            self._wake_active.clear()
         heard = self._endpointer.heard_speech
         self._close_recording(
             empty_detail="nothing said" if not heard else "too short, ignored"
