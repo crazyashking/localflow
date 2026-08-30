@@ -22,7 +22,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from localflow import glow  # noqa: E402
+from localflow import glow, overlay  # noqa: E402
 from localflow.overlay import STATE_COLOURS  # noqa: E402
 
 failures = 0
@@ -565,6 +565,79 @@ except OSError as exc:
 check(glow.RESUME_GAP_S > glow.FRAME_S * 60,
       "the resume threshold is far longer than a slow frame",
       f"{glow.RESUME_GAP_S}s vs a {glow.FRAME_S * 1000:.0f}ms frame")
+
+print("\nstaying on top")
+# The failure this catches leaves every window valid and every frame drawn, so
+# none of the checks above can see it. WS_EX_TOPMOST only decides where a window
+# ENTERS the topmost band; every window that asks to be topmost afterwards lands
+# in front of it. Over a long session the bands sink behind the taskbar, a
+# launcher or a game overlay and the glow is invisible with nothing wrong.
+import ctypes  # noqa: E402
+from ctypes import wintypes  # noqa: E402
+
+SWP_SHOWWINDOW = 0x0040
+check(not glow.SWP_HOLD & SWP_SHOWWINDOW,
+      "the hold never carries SWP_SHOWWINDOW",
+      "it runs while the bands are hidden, so that flag would light the rim")
+
+
+def _z_order() -> dict[int, int]:
+    """Every top-level window by handle, front of the z-order first."""
+    order: dict[int, int] = {}
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _collect(hwnd, _param):
+        order[hwnd] = len(order)
+        return True
+
+    glow.user32.EnumWindows(proc(_collect), 0)
+    return order
+
+
+try:
+    live = glow.BorderGlow(lambda: 0.0, sweep_style="wash", sweep_seconds=0.7)
+    live._build()
+    windows = [w.hwnd for w in (*live._bands, *live._floods)]
+    # Asks to be topmost after the bands already exist, which is what the
+    # taskbar, a notification and every launcher do throughout a session.
+    intruder = glow.user32.CreateWindowExW(
+        glow.WS_EX_TOPMOST | glow.WS_EX_TOOLWINDOW | glow.WS_EX_NOACTIVATE,
+        glow._CLASS_NAME, None, glow.WS_POPUP, 0, 0, 8, 8,
+        None, None, glow.kernel32.GetModuleHandleW(None), None,
+    )
+    if not intruder:
+        raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
+    order = _z_order()
+    sunk = [h for h in windows if order.get(h, -1) > order.get(intruder, -1)]
+    check(len(sunk) == len(windows),
+          "a later topmost window starts out in front of every band",
+          f"{len(sunk)} of {len(windows)} sank behind it")
+
+    for window in (*live._bands, *live._floods):
+        window.hold_topmost()
+    order = _z_order()
+    held = [h for h in windows if order.get(h, len(order)) < order.get(intruder, -1)]
+    check(len(held) == len(windows),
+          "and the hold puts all of them back in front",
+          f"{len(held)} of {len(windows)} recovered")
+    # The hold runs on a timer regardless of state, and the bands are hidden for
+    # almost all of it. Raising one must never be what makes it show.
+    check(not any(glow.user32.IsWindowVisible(h) for h in windows),
+          "without showing a band that was hidden")
+
+    glow.user32.DestroyWindow(intruder)
+    for window in (*live._bands, *live._floods):
+        window.destroy()
+except OSError as exc:
+    print(f"  SKIP  no desktop to open windows on ({exc})")
+
+check(glow.TOPMOST_INTERVAL_S == overlay.TOPMOST_INTERVAL_S,
+      "the glow and the capsule hold their place on the same beat",
+      f"glow {glow.TOPMOST_INTERVAL_S}s, capsule {overlay.TOPMOST_INTERVAL_S}s: "
+      "one interval means one answer to how long either can stay buried")
+check(glow.TOPMOST_INTERVAL_S > glow.FRAME_S * 30,
+      "and the interval keeps it well clear of the frame path",
+      f"every {glow.TOPMOST_INTERVAL_S}s against a {glow.FRAME_S * 1000:.0f}ms frame")
 
 print("\ncolour rule")
 # bench/test_overlay_colour.py owns the palette itself. What is untested there

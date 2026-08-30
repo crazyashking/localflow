@@ -74,6 +74,15 @@ WS_EX_TOOLWINDOW = 0x00000080        # keeps it out of Alt+Tab and the taskbar
 SW_HIDE = 0
 SW_SHOWNOACTIVATE = 4
 
+HWND_TOPMOST = -1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+# Deliberately no SWP_SHOWWINDOW, which the capsule does pass. The bands spend
+# most of their life hidden, and adding it would show every one of them on the
+# next reassertion whether or not anything is being dictated.
+SWP_HOLD = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+
 ULW_ALPHA = 0x00000002
 AC_SRC_OVER = 0x00
 AC_SRC_ALPHA = 0x01
@@ -175,6 +184,11 @@ user32.CreateWindowExW.argtypes = (
 user32.CreateWindowExW.restype = wintypes.HWND
 user32.DestroyWindow.argtypes = (wintypes.HWND,)
 user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.SetWindowPos.argtypes = (
+    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, wintypes.UINT,
+)
+user32.SetWindowPos.restype = wintypes.BOOL
 user32.GetDC.argtypes = (wintypes.HWND,)
 user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = (wintypes.HWND, wintypes.HDC)
@@ -318,6 +332,18 @@ FADE_OUT_S = 0.38
 RESUME_GAP_S = 5.0
 GEOMETRY_CHECK_S = 2.0
 FAILED_PUSH_LIMIT = 8
+
+# A fourth way the glow goes missing, and the only one that leaves every window
+# and every device context perfectly valid. WS_EX_TOPMOST is set once at
+# creation, and it decides nothing beyond where the window enters the topmost
+# band. Every later window that asks to be topmost lands above these, so over a
+# long session the bands sink to the bottom of that band and end up behind the
+# taskbar, a launcher, a game overlay or the lock screen. The frames are still
+# being drawn and pushed, so nothing fails and nothing is logged; the light is
+# just underneath something. The capsule has reasserted topmost on a timer since
+# it was written (see _hold_position in overlay.py), and the glow needs it for
+# the same reason: it outlives everything it shares the screen with.
+TOPMOST_INTERVAL_S = 2.0
 
 # Every easing below is a time constant in seconds, converted to a per-frame
 # coefficient with _coef. Easing by a fixed fraction per frame instead ties the
@@ -583,6 +609,16 @@ def _make_dib(dc: int, w: int, h: int) -> tuple[int, ctypes.c_void_p, int]:
     return bitmap, bits, old
 
 
+def _hold_topmost(hwnd: int) -> None:
+    """Put one window back at the front of the topmost band.
+
+    Cheap enough to call on a timer: with every flag but the z-order suppressed,
+    a window that is already at the front costs a no-op inside the window
+    manager and paints nothing. See TOPMOST_INTERVAL_S for why it is needed.
+    """
+    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_HOLD)
+
+
 class _Band:
     """One edge of the frame: a layered window and the pixels behind it."""
 
@@ -697,6 +733,9 @@ class _Band:
     def show(self, visible: bool) -> None:
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if visible else SW_HIDE)
 
+    def hold_topmost(self) -> None:
+        _hold_topmost(self.hwnd)
+
     def destroy(self) -> None:
         gdi32.SelectObject(self.dc, self.old_bitmap)
         gdi32.DeleteObject(self.bitmap)
@@ -806,6 +845,9 @@ class _Flood:
 
     def show(self, visible: bool) -> None:
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if visible else SW_HIDE)
+
+    def hold_topmost(self) -> None:
+        _hold_topmost(self.hwnd)
 
     def destroy(self) -> None:
         gdi32.DeleteObject(self.bitmap)
@@ -1023,6 +1065,7 @@ class BorderGlow:
         last_tick = time.perf_counter()
         last_geometry = self._geometry()
         next_geometry_check = time.perf_counter() + GEOMETRY_CHECK_S
+        next_topmost = time.perf_counter() + TOPMOST_INTERVAL_S
         failed_pushes = 0
         try:
             while not self._stop.is_set():
@@ -1057,8 +1100,19 @@ class BorderGlow:
                     visible = False
                     flooding = False
                     next_frame = time.perf_counter()
+                    next_topmost = next_frame + TOPMOST_INTERVAL_S
                     print(f"\n[glow] rebuilt: {reason}\n")
                     continue
+
+                # Reasserted whether or not the bands are showing. Waiting until
+                # an utterance would put the fix a frame behind the light it is
+                # meant to protect, and the first frame is the one the sweep
+                # makes the most of.
+                if now >= next_topmost:
+                    next_topmost = now + TOPMOST_INTERVAL_S
+                    for window in (*self._bands, *self._floods):
+                        window.hold_topmost()
+
                 # Windows expects every thread that owns a window to drain its
                 # queue. These windows get almost no messages, but a thread that
                 # never pumps is one Windows can decide is hung.
