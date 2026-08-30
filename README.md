@@ -4,9 +4,10 @@ Dictation that runs entirely on your own machine. Hold a key or say a wake word,
 speak, and the text appears wherever your cursor is. No audio, text, or
 telemetry ever leaves your computer, and it works with the network off.
 
-Built as a replacement for Wispr Flow, which is cloud-only, has no offline mode,
-caps the free tier at 2,000 words a week, and offers no accent tuning or custom
-vocabulary.
+Built to replace cloud dictation, where every sentence is a network round trip
+to someone else's machine, free tiers are metered by the word, and there is no
+offline mode at all. LocalFlow has no account, no quota, and no network
+dependency.
 
 ## What it does
 
