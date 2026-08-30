@@ -12,8 +12,8 @@
 # CPU-specific build. It simply never resolves the CUDA libraries, and
 # localflow/models.py sends inference to the CPU when it finds them missing.
 #
-# Both flags are load-bearing. See "Dependencies and supply-chain handling" in
-# README.md for why.
+# Dropping either flag changes what pip is allowed to install. See
+# "Dependencies and supply-chain handling" in README.md for what each one stops.
 #
 # Nine of these belong to the wake word (openwakeword and its tree). It is the
 # only engine considered that needs no account, no access key, and no license

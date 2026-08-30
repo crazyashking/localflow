@@ -37,7 +37,7 @@ print(cuda.describe())
 # decision rather than a re-implementation of it. It raises when settings say
 # "cuda" and the GPU is not usable, which is the failure worth being loud about.
 print("\n[2/4] CTranslate2 and device")
-import ctranslate2  # noqa: E402  (import order is load-bearing here)
+import ctranslate2  # noqa: E402  (cuda.init() above must run before this)
 
 print(f"  ctranslate2      {ctranslate2.__version__}")
 print(f"  device setting   {settings.device!r}")

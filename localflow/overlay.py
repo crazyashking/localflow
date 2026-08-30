@@ -4,12 +4,12 @@ A draggable capsule that stays on screen for the life of the process. It shows
 a flat line at rest, a live bar meter while you speak, and a travelling pulse
 while the model decodes.
 
-The capsule itself takes the state colour, not just the bars, so the whole thing
-shifts hue as you talk. That is a deliberate choice rather than an oversight.
+The capsule takes the state colour along with the bars, so the whole thing
+shifts hue as you talk. That is deliberate.
 
-Three decisions here are load-bearing rather than cosmetic. Each is explained
-where it is enforced: window focus in _apply_window_styles, the choice of
-state colours above STATE_COLOURS, and per-frame cost in _paint_background.
+Three decisions here shape how the capsule behaves, and each is explained where
+it is enforced: window focus in _apply_window_styles, the choice of state
+colours above STATE_COLOURS, and per-frame cost in _paint_background.
 """
 
 from __future__ import annotations

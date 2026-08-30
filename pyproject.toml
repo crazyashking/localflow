@@ -60,8 +60,8 @@ extend-exclude = [".venv"]
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "C4", "SIM"]
 
-# No per-file-ignores on purpose. Import order is load-bearing in two places
-# and cannot be sorted (the NVIDIA DLL directories must be registered before
-# anything pulls in ctranslate2, and the bench scripts have to extend sys.path
-# before importing localflow), but those sites carry an explicit `# noqa: E402`
-# each, so the exception stays visible at the line it applies to.
+# No per-file-ignores on purpose. Import order decides whether the program runs
+# in two places and cannot be sorted (the NVIDIA DLL directories must be
+# registered before anything pulls in ctranslate2, and the bench scripts have to
+# extend sys.path before importing localflow), but those sites carry an explicit
+# `# noqa: E402` each, so the exception stays visible at the line it applies to.

@@ -8,7 +8,7 @@ It runs alongside the capsule in overlay.py. The capsule is exact, small, and
 always on screen. The glow is peripheral and only appears during an utterance,
 so you get feedback while looking at whatever you are dictating into.
 
-Four things here are load-bearing.
+Four decisions shape everything below.
 
 **Per-pixel alpha.** A soft falloff needs a real alpha value at every pixel,
 which Tk cannot do: it only offers whole-window opacity and a colour key, and a

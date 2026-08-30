@@ -200,7 +200,9 @@ roughly three times faster and noticeably less accurate on unusual words.
 | `device` | `auto` (default) takes the GPU when one is usable and the CPU when it is not. `cuda` refuses to start rather than fall back, which is what you want if a silent drop to CPU speed would go unnoticed. `cpu` forces the CPU even on a machine with a GPU. |
 | `model` | Whisper model. `auto` (default) picks `large-v3-turbo` on the GPU and `small.en` on the CPU, since large-v3-turbo on a CPU decodes at about real time. Override with `large-v3-turbo`, `small`, `small.en`, `base` or `base.en`. The `.en` builds are English-only and are both faster and more accurate on English. |
 | `language` | Language code, default `en`. `null` lets Whisper detect it, which costs a little speed. |
+| `beam_size` | Whisper beam search width, default 5. Lower it to 1 for greedy decoding, which is faster and slightly less accurate. |
 | `inject_method` | `auto`, `paste`, or `type`. See below. |
+| `paste_threshold_chars` | How long a transcription has to be before `auto` pastes instead of typing, default 120. |
 | `save_transcripts` | Whether every utterance is also appended to a file on disk, default `true`. Set `false` to keep nothing. |
 | `transcript_dir` | Where those files go, default `Documents\LocalFlow\transcripts`. |
 | `max_seconds` | Longest single utterance, default 600. You are warned if you hit it. |
@@ -610,7 +612,8 @@ Two strategies, because neither works everywhere:
 - **paste**: clipboard plus Ctrl+V. Constant time regardless of length, and the
   only reliable option in some Electron apps.
 
-`auto` types short text and pastes long text, and it checks the clipboard first.
+`auto` types anything under `paste_threshold_chars` (120 by default) and pastes
+anything longer, and it checks the clipboard first.
 Borrowing the clipboard means only plain text can be put back, so anything
 richer would be destroyed. The check is an allow-list, and an unrecognised
 format makes it type instead:
@@ -695,9 +698,10 @@ than no test:
 ```
 
 Configured in `pyproject.toml`. The only suppression in the codebase is `E402`,
-used where import order is genuinely load-bearing: the NVIDIA DLL directories
-have to be registered before anything pulls in `ctranslate2`, and the bench
-scripts have to extend `sys.path` before importing `localflow`.
+used in the two places where import order decides whether the program runs at
+all: the NVIDIA DLL directories have to be registered before anything pulls in
+`ctranslate2`, and the bench scripts have to extend `sys.path` before importing
+`localflow`.
 
 ## Dependencies and supply-chain handling
 
