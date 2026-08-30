@@ -111,11 +111,20 @@ check("the fresh hook still fires", len(presses) == 1 and len(releases) == 1,
 # push-to-talk is dead until restart.
 inject._send([inject._key_event(vk=VK_TEST)])
 time.sleep(0.1)
+releases.clear()
 listener.rehook()
 for _ in range(50):
     if listener.rehooks == before_rehooks + 2:
         break
     time.sleep(0.02)
+time.sleep(0.1)
+# Forgetting the key is only half of it. The app started a recording on that
+# key-down and is waiting for a release to close it, and the real key-up will
+# be ignored now that the listener no longer believes the key is down. Without
+# a release here the recording ran until the next press, holding the overlay in
+# "recording" and then discarding everything it had captured.
+check("a key held across the reinstall gets its missing release",
+      len(releases) == 1, f"({len(releases)})")
 presses.clear()
 inject._send([inject._key_event(vk=VK_TEST)])
 time.sleep(0.2)

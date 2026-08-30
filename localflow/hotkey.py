@@ -202,8 +202,15 @@ class HotkeyListener:
         if old:
             user32.UnhookWindowsHookEx(old)
         # A key held at the moment the machine slept never delivered its key-up,
-        # so the recorder would be left waiting for a release that is not coming.
-        self._down = False
+        # so the release is delivered here instead. Clearing the flag alone was
+        # not enough: the handler only fires on_release when it believes the key
+        # is down, so the real key-up was then ignored too and the recording it
+        # started never closed. The app sat in "recording" with the overlay lit
+        # and an empty room filling the buffer until the next press, which threw
+        # the captured audio away and started again.
+        was_down, self._down = self._down, False
+        if was_down:
+            self._safe(self.on_release)
         self.rehooks += 1
 
     def rehook(self) -> bool:
