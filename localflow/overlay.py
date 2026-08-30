@@ -256,6 +256,8 @@ class WaveOverlay:
         self._closing = False
         self._last_tick = time.monotonic()
         self._next_topmost = 0.0
+        # So a fault that repeats on every frame is reported once, not at 40fps.
+        self._reported_fault = False
 
         # Canvas item ids, created once and reconfigured per frame.
         self._bg_items: list[int] = []
@@ -609,13 +611,8 @@ class WaveOverlay:
 
     # --- animation loop -----------------------------------------------------
 
-    def _tick(self) -> None:
-        if self._closing:
-            if self._root is not None:
-                self._root.destroy()
-                self._root = None
-            return
-
+    def _frame(self) -> None:
+        """One frame of state and drawing. Called only by _tick."""
         assert self._root is not None
         self._phase += 0.30
         self._hold_position()
@@ -630,6 +627,34 @@ class WaveOverlay:
             self._root.attributes("-alpha", self._alpha)
 
         self._draw()
+
+    def _tick(self) -> None:
+        """Draw a frame and book the next one.
+
+        The reschedule at the end is the only thing keeping the capsule alive,
+        so the frame is contained to make sure it is always reached. When an
+        exception could skip it, one bad frame ended the animation for good:
+        the window stayed on screen frozen at whatever it last drew, stopped
+        reasserting its place on top, and left stop() with nothing to act on,
+        so quitting hung with a dead capsule still drawn over everything. Tk
+        prints such an exception and carries on, which is why it left no other
+        trace.
+        """
+        if self._closing:
+            if self._root is not None:
+                self._root.destroy()
+                self._root = None
+            return
+
+        assert self._root is not None
+        try:
+            self._frame()
+        except Exception as exc:
+            # Once per process. A fault that repeats every frame would
+            # otherwise print 40 times a second.
+            if not self._reported_fault:
+                self._reported_fault = True
+                print(f"\n[overlay] frame error, the capsule keeps running: {exc!r}\n")
         self._root.after(FRAME_MS, self._tick)
 
     def run(self) -> None:

@@ -190,6 +190,33 @@ def driver() -> None:
     else:
         print("  SKIP  negative coordinates (no monitor left of the primary)")
 
+    # The animation loop books its own next frame, so anything that escapes a
+    # frame used to end it for good. The window then sat frozen at whatever it
+    # last drew, stopped holding its place on top, and stop() had nothing left
+    # to act on, so quitting hung with a dead capsule over everything. Tk prints
+    # such an exception and keeps its mainloop running, which is why it left no
+    # other trace.
+    print("\nsurviving a bad frame")
+    seen = {"frames": 0}
+    healthy = overlay._frame
+
+    def one_bad_frame() -> None:
+        seen["frames"] += 1
+        if seen["frames"] == 2:
+            raise RuntimeError("stand-in for a transient TclError")
+        healthy()
+
+    overlay._frame = one_bad_frame
+    before_frames = seen["frames"]
+    time.sleep(0.6)
+    check("the loop keeps drawing after a frame raises",
+          seen["frames"] > before_frames + 5,
+          f"({seen['frames']} frames in 0.6s, expected roughly 24)")
+    overlay._frame = healthy
+    # And stop() still reaches the loop, which is what actually closes the app.
+    check("the capsule is still animating when asked to close",
+          overlay._root is not None)
+
     overlay.stop()
 
 
