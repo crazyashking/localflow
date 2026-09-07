@@ -7,3 +7,8 @@
 # Without this, `* text=auto` above is one bad heuristic away from rewriting
 # line endings inside a model file and corrupting it on checkout.
 *.onnx binary
+# Same reason as the model file above: these are binary and must never have
+# their bytes rewritten as if they were text.
+*.gif binary
+*.png binary
+*.mp4 binary

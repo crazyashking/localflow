@@ -9,6 +9,14 @@ to someone else's machine, free tiers are metered by the word, and there is no
 offline mode at all. LocalFlow has no account, no quota, and no network
 dependency.
 
+![LocalFlow running: the console reports 269 characters decoded in 0.41
+seconds, and the dictated paragraph has been pasted into the editor on the
+right](docs/media/dictation.png)
+
+One utterance, start to finish. 18.1 seconds of speech decoded in 0.41 seconds,
+which is 44 times faster than real time, and the text pasted straight into the
+window that had focus. The capsule above the editor is the entire interface.
+
 ## What it does
 
 - **Push-to-talk.** Hold a key, speak, release. Working out of the box.
@@ -239,6 +247,12 @@ far side. Once it has settled the band thickens and brightens with your voice,
 pulses slowly in amber while the model decodes, holds dim for a couple of
 seconds to show it is listening again, then fades out evenly.
 
+![The edge glow entering from the left, settling into the rim, and pulsing amber
+while the model decodes](docs/media/edge-glow.gif)
+
+The recording above is scaled down and reduced to 170 frames, so the real thing
+is smoother and the colour is cleaner than a 256-colour GIF can show.
+
 Three deliberate asymmetries:
 
 - **The arrival travels and the dismissal does not.** Arriving is worth
@@ -464,10 +478,36 @@ A 260x44 capsule with true semicircular ends rather than the rounded rectangle
 every overlay uses. It stays visible the whole time the app is running and only
 goes away when the app exits.
 
+![The capsule cycling through idle, listening, speaking, and
+decoding](docs/media/capsule.gif)
+
 **It shows a flat line until you hold the hotkey.** The line becomes 24
 round-capped bars the moment recording starts, and drops back to a line when it
 stops. Bars mean the microphone is live, so showing them while nothing is being
 captured would claim something untrue.
+
+Colour carries the state, so you can read it from the corner of your eye
+without looking directly at it:
+
+**Idle.** Dim indigo, flat line, no bars. The microphone is closed.
+
+![Capsule idle](docs/media/capsule-idle.png)
+
+**Listening, and you are silent.** Violet. The microphone is open and hearing
+nothing.
+
+![Capsule listening](docs/media/capsule-listening.png)
+
+**Speaking.** Pink, and the bars follow your volume. Only the bar heights
+change as you get louder, because a colour that churned with the level would be
+noise.
+
+![Capsule while speaking](docs/media/capsule-speaking.png)
+
+**Decoding.** Amber, pulsing. The microphone is closed again and the model is
+turning the audio into text.
+
+![Capsule while decoding](docs/media/capsule-transcribing.png)
 
 The bars follow your volume and nothing else. There is no idle animation and no
 ripple: an earlier version multiplied every bar by a travelling sine so a quiet
