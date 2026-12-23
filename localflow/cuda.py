@@ -23,8 +23,7 @@ written to the registry and the system PATH is untouched.
 
 None of this is fatal on its own. A machine with no NVIDIA libraries installed
 is a supported CPU install, so init() records why the GPU is unavailable and
-returns. models.py reads that to pick the device. require() is the variant for
-callers that genuinely cannot continue without a GPU.
+returns. models.py reads that to pick the device.
 """
 
 from __future__ import annotations
@@ -39,7 +38,7 @@ _handles: list = []
 _registered: list[Path] = []
 _initialised = False
 # Why the GPU libraries cannot be used, or None when they are fine. Set once by
-# init() and read by problem() and require().
+# init() and read by problem().
 _problem: str | None = None
 
 
@@ -127,18 +126,6 @@ def problem() -> str | None:
     """Why the GPU libraries are unusable, or None when they are fine."""
     init()
     return _problem
-
-
-def require() -> list[Path]:
-    """init(), but fatal when the GPU libraries are missing or incomplete.
-
-    For callers that have already committed to the GPU, where falling back
-    silently would hide the reason the GPU was not used.
-    """
-    dirs = init()
-    if _problem:
-        raise RuntimeError(_problem)
-    return dirs
 
 
 def describe() -> str:

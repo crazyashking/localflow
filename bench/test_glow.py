@@ -396,6 +396,7 @@ lead = (PERIM / 2) * glow.SWEEP_LEAD_FRAC
 trail = (PERIM / 2) * glow.SWEEP_TRAIL_FRAC
 probe = glow._Band.__new__(glow._Band)
 probe.arc = band_arc
+probe.thickness = T
 probe._gain = np.empty_like(band_arc)
 probe._offset = np.empty(band_arc.shape, dtype=np.uint16)
 
@@ -406,7 +407,7 @@ probe_front = float(band_arc.min() + band_arc.max()) / 2
 check(float(band_arc.min()) < probe_front < float(band_arc.max()),
       "the probe front lands inside the band being measured",
       f"front {probe_front:.0f} in {band_arc.min():.0f} to {band_arc.max():.0f}")
-early = probe.sweep_offset(probe_front, lead, trail, T).copy()
+early = probe.sweep_offset(probe_front, lead, trail).copy()
 check(int(early.min()) == 0, "ahead of the wavefront is still dark",
       f"lowest gain row {early.min() // T}")
 check(int(early.max()) > 0, "and behind it is lit",
@@ -419,7 +420,7 @@ check(int(early.max() // T) > settled_row,
       "the wavefront carries a crest brighter than the settled band",
       f"peak row {early.max() // T} vs settled {settled_row}")
 
-done = probe.sweep_offset(PERIM, lead, trail, T)
+done = probe.sweep_offset(PERIM, lead, trail)
 rows = done // T
 check(int(rows.min()) >= settled_row - 2,
       "once it has passed, the whole band sits at the settled level",
@@ -640,11 +641,10 @@ check(glow.TOPMOST_INTERVAL_S > glow.FRAME_S * 30,
       f"every {glow.TOPMOST_INTERVAL_S}s against a {glow.FRAME_S * 1000:.0f}ms frame")
 
 print("\ncolour rule")
-# bench/test_overlay_colour.py owns the palette itself. What is untested there
-# is that _ease_hsv, a SECOND easing implementation living in glow.py, obeys the
-# same green rule as the capsule's. Measured the same way: green counts as green
-# dominating both other channels, rather than by hue number, because that is
-# what the eye actually catches.
+# bench/test_overlay_colour.py owns the palette and checks the capsule's own
+# easing. The glow blends the same colours at a different rate and without the
+# capsule's step limit, so its path gets walked here too. Green counts as green
+# dominating both other channels, because that is what the eye catches.
 import colorsys  # noqa: E402
 
 for start, end in (("quiet", "speaking"), ("speaking", "busy"),
@@ -654,7 +654,7 @@ for start, end in (("quiet", "speaking"), ("speaking", "busy"),
     # the target, so this walks the real path and not a straight interpolation.
     current, greenest = a, 0.0
     for _ in range(120):
-        current = glow._ease_hsv(current, b, 0.16)
+        current = overlay._lerp_hsv(current, b, glow._coef(glow.COLOUR_TAU))
         r, g, bl = colorsys.hsv_to_rgb(*current)
         greenest = max(greenest, g - max(r, bl))
     check(greenest < 0.15, f"no green detour, {start} to {end}",
@@ -710,7 +710,7 @@ try:
             band.render(
                 luts[band.thickness],
                 wave.get(band.w if band.horizontal else band.h),
-                band.sweep_offset(front, lead, trail, band.thickness),
+                band.sweep_offset(front, lead, trail),
             )
         sweep_times.append((time.perf_counter() - t0) * 1000)
     sweep_times.sort()

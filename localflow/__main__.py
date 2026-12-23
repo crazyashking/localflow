@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 
-from . import audio, autostart, hotkey
+from . import audio, autostart, glow, hotkey, wake
 from .app import DictationApp
 from .config import Settings, write_default_settings
 
@@ -37,8 +37,7 @@ def main() -> int:
     # scales the first time it draws, and a late call is ignored. Without it
     # every overlay is rendered small and bitmap stretched up, which costs the
     # glow its soft falloff on any display above 100% scaling.
-    from . import glow as _glow
-    awareness = _glow.enable_dpi_awareness()
+    awareness = glow.enable_dpi_awareness()
 
     print("LocalFlow: local dictation, nothing leaves this machine")
     print("-" * 62)
@@ -61,13 +60,12 @@ def main() -> int:
         print("            CPU decoding is far slower than a GPU. If dictation")
         print("            lags, set \"model\": \"base.en\" in settings.json.")
     if settings.wake_word:
-        from . import wake
         # phrase_label rather than a REGISTRY lookup: REGISTRY holds only the
         # three pretrained phrases, so a model trained in training/ printed as
         # "(unknown)" here while working perfectly everywhere else.
         try:
             phrase = wake.phrase_label(settings.wake_phrase)
-        except Exception:
+        except wake.WakeError:
             phrase = f"{settings.wake_phrase} (not found)"
         ends = {
             "both": f"{settings.wake_endpoint_silence:.1f}s silence, or tap the hotkey",
@@ -86,7 +84,7 @@ def main() -> int:
     if autostart_status:
         print(f"  startup   {autostart_status}")
     if settings.glow:
-        lit = _glow.monitors()
+        lit = glow.monitors()
         if settings.glow_monitors != "all":
             lit = lit[:1]
         sizes = ", ".join(

@@ -53,7 +53,13 @@ from ctypes import wintypes
 
 import numpy as np
 
-from .overlay import SPEECH_HANG_FRAMES, SPEECH_OFF, SPEECH_ON, STATE_COLOURS
+from .overlay import (
+    SPEECH_HANG_FRAMES,
+    SPEECH_OFF,
+    SPEECH_ON,
+    STATE_COLOURS,
+    _lerp_hsv,
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -471,9 +477,9 @@ def _smoothstep(x: float) -> float:
     return x * x * (3.0 - 2.0 * x)
 
 
-def _response(level: float, knee: float = RESPONSE_KNEE) -> float:
+def _response(level: float) -> float:
     """Loudness to visual response, saturating smoothly instead of clipping."""
-    return (1.0 - math.exp(-knee * level)) / (1.0 - math.exp(-knee))
+    return (1.0 - math.exp(-RESPONSE_KNEE * level)) / (1.0 - math.exp(-RESPONSE_KNEE))
 
 
 _CLASS_NAME = "LocalFlowGlowBand"
@@ -609,17 +615,74 @@ def _make_dib(dc: int, w: int, h: int) -> tuple[int, ctypes.c_void_p, int]:
     return bitmap, bits, old
 
 
-def _hold_topmost(hwnd: int) -> None:
-    """Put one window back at the front of the topmost band.
+def _pixel_view(bits: ctypes.c_void_p, w: int, h: int) -> np.ndarray:
+    """A numpy view straight onto a DIB's pixels, cleared to transparent.
 
-    Cheap enough to call on a timer: with every flag but the z-order suppressed,
-    a window that is already at the front costs a no-op inside the window
-    manager and paints nothing. See TOPMOST_INTERVAL_S for why it is needed.
+    A frame is written once into the memory Windows will read, with no copy in
+    between.
     """
-    user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_HOLD)
+    raw = (ctypes.c_uint8 * (w * h * 4)).from_address(bits.value)
+    pixels = np.ctypeslib.as_array(raw).reshape(h, w, 4)
+    pixels[:] = 0
+    return pixels
 
 
-class _Band:
+class _LayeredWindow:
+    """A click-through topmost window with per-pixel alpha, created hidden."""
+
+    def __init__(self, x: int, y: int, w: int, h: int) -> None:
+        self.w, self.h = w, h
+        self.hwnd = user32.CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
+            | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            _CLASS_NAME, None, WS_POPUP, x, y, w, h,
+            None, None, kernel32.GetModuleHandleW(None), None,
+        )
+        if not self.hwnd:
+            raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
+
+        screen_dc = user32.GetDC(None)
+        self.dc = gdi32.CreateCompatibleDC(screen_dc)
+        user32.ReleaseDC(None, screen_dc)
+        self.bitmap, self.bits, self.old_bitmap = _make_dib(self.dc, w, h)
+
+        self.pos = wintypes.POINT(x, y)
+        self.size = wintypes.SIZE(w, h)
+        self.src = wintypes.POINT(0, 0)
+
+    def push(self, screen_dc: int, blend: BLENDFUNCTION) -> bool:
+        """Hand the frame to Windows. False means the window needs rebuilding.
+
+        The result is checked rather than discarded because this is exactly what
+        fails after the machine sleeps: the device contexts and the bitmaps
+        behind them stop being valid, every call quietly returns false, and the
+        glow is gone for the rest of the session with nothing logged.
+        """
+        return bool(user32.UpdateLayeredWindow(
+            self.hwnd, screen_dc, ctypes.byref(self.pos), ctypes.byref(self.size),
+            self.dc, ctypes.byref(self.src), 0, ctypes.byref(blend), ULW_ALPHA,
+        ))
+
+    def show(self, visible: bool) -> None:
+        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if visible else SW_HIDE)
+
+    def hold_topmost(self) -> None:
+        """Put this window back at the front of the topmost band.
+
+        Cheap enough to call on a timer: with every flag but the z-order
+        suppressed, a window already at the front costs a no-op inside the
+        window manager. See TOPMOST_INTERVAL_S for why it is needed.
+        """
+        user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_HOLD)
+
+    def destroy(self) -> None:
+        gdi32.SelectObject(self.dc, self.old_bitmap)
+        gdi32.DeleteObject(self.bitmap)
+        gdi32.DeleteDC(self.dc)
+        user32.DestroyWindow(self.hwnd)
+
+
+class _Band(_LayeredWindow):
     """One edge of the frame: a layered window and the pixels behind it."""
 
     def __init__(
@@ -633,40 +696,17 @@ class _Band:
         self._gain = np.empty_like(arc)
         self._offset = np.empty(arc.shape, dtype=np.uint16)
         mon_x, mon_y, mon_w, mon_h = mon
-        x0, y0, self.w, self.h = rect
+        x0, y0, w, h = rect
+        super().__init__(mon_x + x0, mon_y + y0, w, h)
+        self.pixels = _pixel_view(self.bits, w, h)
         self.horizontal = horizontal
         self.thickness = thickness
-        self.dist = _distance_field(mon_w, mon_h, x0, y0, self.w, self.h, thickness)
+        self.dist = _distance_field(mon_w, mon_h, x0, y0, w, h, thickness)
         # The no-shimmer path indexes with this directly and skips a multiply
         # and a cast over every pixel in the band.
         self.dist_idx = self.dist.astype(np.uint16)
         self._scaled = np.empty_like(self.dist)
         self._idx = np.empty(self.dist.shape, dtype=np.uint16)
-
-        self.hwnd = user32.CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
-            | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            _CLASS_NAME, None, WS_POPUP,
-            mon_x + x0, mon_y + y0, self.w, self.h,
-            None, None, kernel32.GetModuleHandleW(None), None,
-        )
-        if not self.hwnd:
-            raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
-
-        screen_dc = user32.GetDC(None)
-        self.dc = gdi32.CreateCompatibleDC(screen_dc)
-        self.bitmap, bits, self.old_bitmap = _make_dib(self.dc, self.w, self.h)
-        user32.ReleaseDC(None, screen_dc)
-
-        # A numpy view straight onto the DIB's pixels, so a frame is written
-        # once into the memory Windows will read, with no copy in between.
-        raw = (ctypes.c_uint8 * (self.w * self.h * 4)).from_address(bits.value)
-        self.pixels = np.ctypeslib.as_array(raw).reshape(self.h, self.w, 4)
-        self.pixels[:] = 0
-
-        self.pos = wintypes.POINT(mon_x + x0, mon_y + y0)
-        self.size = wintypes.SIZE(self.w, self.h)
-        self.src = wintypes.POINT(0, 0)
 
     def render(
         self, lut: np.ndarray, wave: np.ndarray | None,
@@ -698,7 +738,7 @@ class _Band:
         np.take(lut, idx, axis=0, mode="clip", out=self.pixels)
 
     def sweep_offset(
-        self, front: float, lead: float, trail: float, thickness: int
+        self, front: float, lead: float, trail: float
     ) -> np.ndarray:
         """Row of the gain table each slice of this band should read from."""
         delta = front - self.arc
@@ -714,33 +754,8 @@ class _Band:
         self._gain *= (SWEEP_GAIN_STEPS - 1) / (1.0 + SWEEP_BOOST)
         np.clip(self._gain, 0, SWEEP_GAIN_STEPS - 1, out=self._gain)
         self._offset[:] = self._gain
-        self._offset *= thickness
+        self._offset *= self.thickness
         return self._offset
-
-    def push(self, screen_dc: int, blend: BLENDFUNCTION) -> bool:
-        """Hand the frame to Windows. False means the window needs rebuilding.
-
-        The result is checked rather than discarded because this is exactly what
-        fails after the machine sleeps: the device contexts and the bitmaps
-        behind them stop being valid, every call quietly returns false, and the
-        glow is gone for the rest of the session with nothing logged.
-        """
-        return bool(user32.UpdateLayeredWindow(
-            self.hwnd, screen_dc, ctypes.byref(self.pos), ctypes.byref(self.size),
-            self.dc, ctypes.byref(self.src), 0, ctypes.byref(blend), ULW_ALPHA,
-        ))
-
-    def show(self, visible: bool) -> None:
-        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if visible else SW_HIDE)
-
-    def hold_topmost(self) -> None:
-        _hold_topmost(self.hwnd)
-
-    def destroy(self) -> None:
-        gdi32.SelectObject(self.dc, self.old_bitmap)
-        gdi32.DeleteObject(self.bitmap)
-        gdi32.DeleteDC(self.dc)
-        user32.DestroyWindow(self.hwnd)
 
 
 def _wash_coord(direction: str, w: int, h: int) -> np.ndarray:
@@ -766,7 +781,7 @@ def _wash_coord(direction: str, w: int, h: int) -> np.ndarray:
     return np.ascontiguousarray(field, dtype=np.float32)
 
 
-class _Flood:
+class _Flood(_LayeredWindow):
     """Full-screen window for the intro wash, on one monitor.
 
     Draws into a quarter-size buffer that GDI stretches up, so the cost is a
@@ -777,8 +792,8 @@ class _Flood:
     def __init__(self, mon: tuple[int, int, int, int], thickness: int,
                  direction: str) -> None:
         mon_x, mon_y, w, h = mon
+        super().__init__(mon_x, mon_y, w, h)
         self.thickness = thickness
-        self.w, self.h = w, h
         self.sw = max(8, w // FLOOD_SCALE)
         self.sh = max(8, h // FLOOD_SCALE)
 
@@ -794,30 +809,11 @@ class _Flood:
         self._gain = np.empty_like(self.coord)
         self._idx = np.empty(self.coord.shape, dtype=np.uint16)
 
-        self.hwnd = user32.CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST
-            | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            _CLASS_NAME, None, WS_POPUP, mon_x, mon_y, w, h,
-            None, None, kernel32.GetModuleHandleW(None), None,
-        )
-        if not self.hwnd:
-            raise OSError(f"CreateWindowExW failed ({ctypes.get_last_error()})")
-
-        screen_dc = user32.GetDC(None)
-        self.dc = gdi32.CreateCompatibleDC(screen_dc)       # full size, for ULW
-        self.small_dc = gdi32.CreateCompatibleDC(screen_dc)  # what numpy fills
-        self.bitmap, _, _ = _make_dib(self.dc, w, h)
-        self.small_bitmap, bits, _ = _make_dib(self.small_dc, self.sw, self.sh)
-        user32.ReleaseDC(None, screen_dc)
+        # What numpy fills. push() stretches it into the window's own bitmap.
+        self.small_dc = gdi32.CreateCompatibleDC(self.dc)
+        self.small_bitmap, bits, self.old_small = _make_dib(self.small_dc, self.sw, self.sh)
+        self.pixels = _pixel_view(bits, self.sw, self.sh)
         gdi32.SetStretchBltMode(self.dc, STRETCH_HALFTONE)
-
-        raw = (ctypes.c_uint8 * (self.sw * self.sh * 4)).from_address(bits.value)
-        self.pixels = np.ctypeslib.as_array(raw).reshape(self.sh, self.sw, 4)
-        self.pixels[:] = 0
-
-        self.pos = wintypes.POINT(mon_x, mon_y)
-        self.size = wintypes.SIZE(w, h)
-        self.src = wintypes.POINT(0, 0)
 
     def render(self, lut: np.ndarray, front: float) -> None:
         # Everything behind the front is lit, with a soft leading edge ahead of
@@ -836,25 +832,16 @@ class _Flood:
         np.take(lut, self._idx, axis=0, mode="clip", out=self.pixels)
 
     def push(self, screen_dc: int, blend: BLENDFUNCTION) -> bool:
+        """Stretch the small buffer over the full-size one, then push that."""
         gdi32.StretchBlt(self.dc, 0, 0, self.w, self.h,
                          self.small_dc, 0, 0, self.sw, self.sh, SRCCOPY)
-        return bool(user32.UpdateLayeredWindow(
-            self.hwnd, screen_dc, ctypes.byref(self.pos), ctypes.byref(self.size),
-            self.dc, ctypes.byref(self.src), 0, ctypes.byref(blend), ULW_ALPHA,
-        ))
-
-    def show(self, visible: bool) -> None:
-        user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE if visible else SW_HIDE)
-
-    def hold_topmost(self) -> None:
-        _hold_topmost(self.hwnd)
+        return super().push(screen_dc, blend)
 
     def destroy(self) -> None:
-        gdi32.DeleteObject(self.bitmap)
+        gdi32.SelectObject(self.small_dc, self.old_small)
         gdi32.DeleteObject(self.small_bitmap)
-        gdi32.DeleteDC(self.dc)
         gdi32.DeleteDC(self.small_dc)
-        user32.DestroyWindow(self.hwnd)
+        super().destroy()
 
 
 class BorderGlow:
@@ -1158,9 +1145,8 @@ class BorderGlow:
                     lead = self._half_perimeter * SWEEP_LEAD_FRAC
                     trail = self._half_perimeter * SWEEP_TRAIL_FRAC
                     for band in self._bands:
-                        offset = band.sweep_offset(
-                            front, lead, trail, band.thickness
-                        ) if sweeping else None
+                        offset = (band.sweep_offset(front, lead, trail)
+                                  if sweeping else None)
                         band.render(
                             luts[band.thickness],
                             wave.get(band.w if band.horizontal else band.h),
@@ -1199,7 +1185,7 @@ class BorderGlow:
 
         # Colour is read first: it is what decides whether this counts as
         # speaking, which the brightness and the ripple both then use.
-        self._colour = _ease_hsv(self._colour, self._target_colour(),
+        self._colour = _lerp_hsv(self._colour, self._target_colour(),
                                  _coef(COLOUR_TAU))
 
         visible = self._visible()
@@ -1388,22 +1374,3 @@ class BorderGlow:
             wave += 1.0
             out[length] = wave
         return out
-
-
-def _ease_hsv(
-    a: tuple[float, float, float], b: tuple[float, float, float], t: float
-) -> tuple[float, float, float]:
-    """Blend two HSV colours the short way round the wheel.
-
-    Blending in RGB instead passes through muddy grey between opposite hues.
-    The green rule above STATE_COLOURS in overlay.py is what keeps the short way
-    round from crossing green.
-    """
-    ah, asat, av = a
-    bh, bsat, bv = b
-    dh = bh - ah
-    if dh > 0.5:
-        dh -= 1.0
-    elif dh < -0.5:
-        dh += 1.0
-    return ((ah + dh * t) % 1.0, asat + (bsat - asat) * t, av + (bv - av) * t)
