@@ -2,8 +2,8 @@
 #
 # The control in the comparison. Four syllables against two, on the theory that
 # a longer phrase sits further from ordinary English and so fires less often on
-# its own. It did: on the same validation audio this reached 81.3% detection at
-# 0.09 false accepts an hour, where "hey flow" managed 69.5% for the same rate.
+# its own. It did: on the same validation audio this reached 81.4% detection at
+# 0.09 false accepts an hour, where "hey flow" managed 69.7% for the same rate.
 # The README's wake word section has the full table.
 #
 # Both configs are kept because that comparison is the evidence for the numbers

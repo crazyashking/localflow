@@ -61,11 +61,12 @@ training\.venv\Scripts\python.exe training\train.py `
 
 Use `training\train.py`, not `-m openwakeword.train`. openWakeWord 0.6.0 was
 written against older versions of its own dependencies and cannot finish a run
-on Windows without five patches: speechbrain's lazy modules break torch's op
+on Windows without six patches: speechbrain's lazy modules break torch's op
 registration, torchaudio no longer decodes anything without FFmpeg, `trim_mmap`
 unlinks a file it still has mapped, the training dataloader ships lambdas to
-spawned workers, and the ONNX export splits weights into a sibling file. Each
-is documented at the point it is applied.
+spawned workers, the ONNX export splits weights into a sibling file, and the
+phonemizer checkpoint will not load under torch's current default. Each is
+documented at the point it is applied.
 
 1. **generate_clips** synthesises the positive examples across many voices,
    speeds and pitches. The long stage, and the one that uses the GPU.

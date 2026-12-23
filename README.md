@@ -79,6 +79,10 @@ leaving it on all day costs no VRAM on either path.
 
 ## Install
 
+You need Git and 64-bit Python 3.14. If you do not have that Python yet,
+`winget install Python.Python.3.14` gets it, alongside any version you already
+have. Then, in PowerShell:
+
 ```powershell
 git clone https://github.com/crazyashking/localflow
 cd localflow
@@ -113,6 +117,9 @@ It reports which device your settings resolve to and runs a real decode on it.
 That downloads the pinned model on first run: roughly 1.6 GB on the GPU path,
 460 MB on the CPU path.
 
+To update later, run `git pull` and repeat the `pip install` line. Your
+`settings.json` is left alone, and any new settings are added to it.
+
 ## Running it
 
 ```powershell
@@ -128,7 +135,8 @@ Close the console window to quit.
 Push-to-talk is all you get on a first run. To start by voice instead, set
 `"wake_word": true` in `settings.json`. That is the only edit needed: the phrase
 defaults to **"hey flow"**, whose model is trained by this project and ships in
-the repo, so there is nothing to download and nothing to train.
+the repo. The first launch with it on downloads two small shared models, 2.4 MB
+in total, and every launch after that is offline.
 
 ```json
 "wake_word": true,
@@ -198,7 +206,8 @@ roughly three times faster and noticeably less accurate on unusual words.
 
 ## Settings
 
-`settings.json` is created on first run. Notable keys:
+`settings.json` is created in the project folder on first run. Edits take effect
+the next time you start LocalFlow. Notable keys:
 
 | key | meaning |
 |---|---|
@@ -378,14 +387,15 @@ Whisper is far too heavy to run continuously, so the detector is
 ONNX runtime. It never uses the GPU and never sees Whisper. **Nothing leaves
 the machine.** An always-on microphone sounds like it contradicts the privacy
 claim this project is built on, so to be explicit: the audio is scored locally
-by a model on your disk, the rolling buffer is a second long and is overwritten
-in place, and there is no network code in the detector at all.
+by a model on your disk, and the rolling buffer is a second long and is
+overwritten in place. The only thing `wake.py` uses the network for is fetching
+its models once.
 
 The default phrase is **"hey flow"**, trained by this project and committed at
-`models/wake/custom/hey_flow.onnx`, so it works from a fresh clone with nothing
-to download. Three of openWakeWord's own phrases also work without training
-anything: `hey_jarvis`, `alexa`, `hey_mycroft`. Those are downloaded on first use
-and checked against a pinned SHA256.
+`models/wake/custom/hey_flow.onnx`. Three of openWakeWord's own phrases also work
+without training anything: `hey_jarvis`, `alexa`, `hey_mycroft`. Those, and the
+two feature models every phrase runs on, are downloaded on first use and checked
+against a pinned SHA256.
 
 ### The false-accept problem, measured
 
@@ -467,6 +477,16 @@ phrase you pick: a hold-off of `wake_debounce_seconds` follows every detection,
 so saying the phrase again inside that window does nothing. Testing at a natural
 three second rhythm looks exactly like a detector missing one attempt in three.
 
+### When it fires on its own
+
+A recording the wake word started is thrown away if nobody speaks before the
+silence timer closes it, so most false starts type nothing. A television, a game
+or another conversation is still speech, and will be transcribed.
+
+Each transcript entry ends with what started it: `hotkey`, or `wake` and the score
+the phrase reached. If the false ones score lower than yours do, set
+`wake_threshold` between the two.
+
 ### Training your own phrase
 
 `training/` builds a model for a phrase nobody has trained yet, and is entirely
@@ -483,18 +503,19 @@ decoding](docs/media/capsule.gif)
 
 **It shows a flat line until you hold the hotkey.** The line becomes 24
 round-capped bars the moment recording starts, and drops back to a line when it
-stops. Bars mean the microphone is live, so showing them while nothing is being
-captured would claim something untrue.
+stops. Bars mean you are being recorded, so showing them while nothing is being
+kept would claim something untrue.
 
 Colour carries the state, so you can read it from the corner of your eye
 without looking directly at it:
 
-**Idle.** Dim indigo, flat line, no bars. The microphone is closed.
+**Idle.** Dim indigo, flat line, no bars. Nothing is being recorded. The
+microphone stream itself stays open so that the first word is never clipped, and
+only the last second is held in memory.
 
 ![Capsule idle](docs/media/capsule-idle.png)
 
-**Listening, and you are silent.** Violet. The microphone is open and hearing
-nothing.
+**Listening, and you are silent.** Violet. Recording, and hearing nothing.
 
 ![Capsule listening](docs/media/capsule-listening.png)
 
@@ -504,8 +525,8 @@ noise.
 
 ![Capsule while speaking](docs/media/capsule-speaking.png)
 
-**Decoding.** Amber, pulsing. The microphone is closed again and the model is
-turning the audio into text.
+**Decoding.** Amber, pulsing. Recording has stopped and the model is turning the
+audio into text.
 
 ![Capsule while decoding](docs/media/capsule-transcribing.png)
 
@@ -581,17 +602,6 @@ Preview it without dictating:
 .\.venv\Scripts\python.exe bench\demo_overlay.py
 ```
 
-### Picking a different shape
-
-```powershell
-.\.venv\Scripts\python.exe bench\demo_styles.py
-```
-
-Draws five candidate meters at once, all fed the same level and all using the
-real colour engine, so the only difference between rows is the shape. The
-current one and the filled polygon it replaced are both in there, labelled, so a
-change can be judged against what it replaced rather than against memory.
-
 ### Why it is built this way
 
 Five constraints shape the overlay. Each one is explained in full where it is
@@ -624,6 +634,11 @@ throughout a run.
 As long as `max_seconds` (default 600, so ten minutes). Whisper itself has no
 practical limit: a 190 second sample transcribes complete, all 24 marker
 sentences recovered, with VAD on. See `bench/test_longform.py`.
+
+Past 25 seconds the audio is decoded in windows, because Whisper only takes its
+punctuation cue at the start of what it is given. Each window ends at the last
+sentence the model finished, so the joins do not leave stray full stops.
+`bench/test_punctuation.py` measures that.
 
 If you do speak past the cap, the app tells you. Dropping the remainder in
 silence would leave you with a transcription that just stops, and nothing on
@@ -693,6 +708,7 @@ window is focused, so click into a text field first, then hold the hotkey.
 ```powershell
 .\.venv\Scripts\python.exe gate_check.py            # device, model load, decode
 .\.venv\Scripts\python.exe bench\test_pipeline.py   # WER + speed vs known text
+.\.venv\Scripts\python.exe bench\test_punctuation.py # long speech, sentence breaks
 .\.venv\Scripts\python.exe bench\test_clipboard.py  # clipboard is never damaged
 .\.venv\Scripts\python.exe bench\test_hotkey.py     # hook fires on synthetic keys
 .\.venv\Scripts\python.exe bench\test_inject.py     # text really lands in a field
@@ -703,7 +719,6 @@ window is focused, so click into a text field first, then hold the hotkey.
 .\.venv\Scripts\python.exe bench\test_overlay_colour.py  # colour + hysteresis
 .\.venv\Scripts\python.exe bench\test_overlay_drag.py    # drag, clamping, monitors
 .\.venv\Scripts\python.exe bench\demo_overlay.py    # overlay visuals + focus safety
-.\.venv\Scripts\python.exe bench\demo_styles.py     # compare meter shapes by eye
 .\.venv\Scripts\python.exe bench\test_wake_modes.py # wake state machine, all end modes
 .\.venv\Scripts\python.exe bench\test_glow.py       # rim tiling, falloff, frame budget
 .\.venv\Scripts\python.exe bench\test_autostart.py  # Startup shortcut, in a temp folder
@@ -778,7 +793,7 @@ localflow/
                the CPU fallback is detected
   hotkey.py    WH_KEYBOARD_LL global hook (ctypes, no admin needed)
   audio.py     16kHz mono float32 mic capture into a ring buffer
-  asr.py       warm-resident Whisper model, anti-hallucination settings
+  asr.py       warm-resident Whisper model, and long audio cut at sentence ends
   inject.py    clipboard paste / Unicode typing at the cursor
   overlay.py   the draggable Tk capsule and its colour engine
   glow.py      screen edge glow: Win32 layered windows, pixels built in numpy
