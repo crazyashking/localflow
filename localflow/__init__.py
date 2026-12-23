@@ -1,6 +1,3 @@
-"""LocalFlow: fully local push-to-talk dictation.
-
-Everything runs on this machine. No audio, text, or telemetry ever leaves it.
-"""
+"""LocalFlow: push-to-talk dictation that runs entirely on this machine."""
 
 __version__ = "0.1.0"

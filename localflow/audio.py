@@ -1,342 +1,165 @@
-"""Microphone capture.
+"""Microphone capture as 16 kHz mono float32, which Whisper takes without resampling.
 
-Captures at 16kHz mono float32, which is Whisper's native input format. That
-means no resampling and no ffmpeg dependency: the numpy array goes straight
-into faster-whisper.
-
-The stream is opened once at startup and left open. Recording is just a flag
-that starts filling a ring buffer, so press-to-first-sample latency is
-effectively zero rather than paying stream-open cost on every utterance.
+The stream opens once at startup and stays open, so a recording starts on the
+key press instead of waiting for the device.
 """
 
 from __future__ import annotations
 
 import contextlib
+import math
 import threading
+import time
 from collections import deque
 from collections.abc import Callable
-from typing import NamedTuple
 
 import numpy as np
 import sounddevice as sd
 
 from .models import SAMPLE_RATE
 
-CHANNELS = 1
-BLOCKSIZE = 1024  # ~64ms at 16kHz
+BLOCKSIZE = 1024  # 64ms
 
-# Audio kept on hand while idle, so a recording can start slightly in the past.
-# The wake word detector fires a few hundred ms after the phrase ends, and
-# people start their sentence immediately, so without this the first word is
-# already gone by the time recording begins.
-#
-# This is only the size of the buffer. How far back a recording actually
-# reaches is chosen per call, because reaching back the full second puts the
-# wake phrase itself into the recording and Whisper duly types "hey flow" at
-# the start of every sentence. See begin().
-PREROLL_SECONDS = 1.0
+# About a second of idle audio, so a wake word recording can start in the past.
+PREROLL_BLOCKS = SAMPLE_RATE // BLOCKSIZE
 
-# RMS that reads as a full-height meter. Speech sits roughly between 0.02 and
-# 0.15 depending on the mic, the gain and how close you sit, so this is the one
-# number worth exposing: too high and the meter barely twitches on a quiet mic.
-DEFAULT_LEVEL_CEILING = 0.14
-
-# Curve applied after scaling. Below 1.0 it lifts quiet sounds, which is what
-# gives small speech visible travel instead of leaving it pinned near the floor.
+# Applied to the meter level. Below 1.0 it lifts quiet speech off the floor.
 LEVEL_CURVE = 0.55
 
-
-class MicError(RuntimeError):
-    pass
+# Share of maxed-out samples above which a clip is worth warning about.
+CLIPPING_LIMIT = 0.001
 
 
 class Recorder:
     def __init__(
         self,
         device: str | int | None = None,
-        max_seconds: float = 120.0,
+        max_seconds: float = 600,
         min_seconds: float = 0.3,
-        level_ceiling: float = DEFAULT_LEVEL_CEILING,
+        level_ceiling: float = 0.14,
         on_block: Callable[[np.ndarray], None] | None = None,
     ):
-        self.device = _resolve_device(device)
-        # Called with every captured block, recording or not, so the wake word
-        # detector can listen without opening a second stream on the same
-        # device. It runs on the PortAudio thread, so whatever is passed here
-        # must only enqueue and return. See the note in _callback.
-        self.on_block = on_block
+        self.device = device
         self.max_seconds = max_seconds
         self.min_seconds = min_seconds
-        # Guarded: a zero or negative ceiling from settings.json would divide by
-        # zero on every audio block, inside the PortAudio callback.
-        self.level_ceiling = max(float(level_ceiling), 1e-3)
+        self.level_ceiling = max(level_ceiling, 1e-3)
+        # Gets every block, recording or not. It runs on the PortAudio thread, so
+        # it must return at once.
+        self.on_block = on_block
+
+        self.recording = False
+        self.overflowed = False  # PortAudio dropped input during this recording
+        self.hit_cap = False  # this recording ran past max_seconds
+        self.last_block = 0.0  # time.monotonic() of the last audio to arrive
 
         self._lock = threading.Lock()
-        self._frames: deque[np.ndarray] = deque()
-        # Rolling window of the most recent idle audio, for begin(preroll=True).
-        # maxlen means old blocks fall off on their own, with no bookkeeping.
-        self._preroll: deque[np.ndarray] = deque(
-            maxlen=max(1, int(PREROLL_SECONDS * SAMPLE_RATE / BLOCKSIZE))
-        )
-        self._recording = False
-        self._n_samples = 0
-        self._peak = 0.0
+        self._frames: list[np.ndarray] = []
+        self._preroll: deque[np.ndarray] = deque(maxlen=PREROLL_BLOCKS)
+        self._level = 0.0
         self._stream: sd.InputStream | None = None
-        self._overflowed = False
-        self._hit_cap = False
-        # Smoothed instantaneous loudness, updated on every block whether or
-        # not we are recording, so the overlay can show a live meter.
-        self._live_level = 0.0
-
-    # --- lifecycle -----------------------------------------------------
 
     def open(self) -> None:
-        if self._stream is not None:
-            return
+        """Start listening. Raises RuntimeError if the microphone is missing or refuses."""
         try:
             self._stream = sd.InputStream(
                 samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
+                channels=1,
                 dtype="float32",
                 blocksize=BLOCKSIZE,
-                device=self.device,
+                device=_find_device(self.device),
                 callback=self._callback,
-                # The callback is Python, so it needs the GIL to run. Anything
-                # else holding the GIL, notably the overlay redrawing, can
-                # delay it long enough for PortAudio to drop incoming samples,
-                # which punches holes in the recording and loses whole words.
-                # High latency buys a much deeper buffer so a late callback is
-                # harmless instead of lossy.
+                # The callback waits for the GIL. A deep buffer keeps a late one
+                # from dropping samples while the overlays draw.
                 latency="high",
             )
             self._stream.start()
-        except Exception as exc:  # sounddevice raises a variety of types
-            raise MicError(f"could not open microphone: {exc}") from exc
+        except Exception as exc:
+            raise RuntimeError(f"could not open the microphone: {exc}") from exc
 
     def close(self) -> None:
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.close()
 
-    # --- capture -------------------------------------------------------
+    def reopen(self) -> None:
+        """Start again after the microphone went away. Raises RuntimeError if it is not back."""
+        self._level = 0.0  # or a wake recording would wait for the old level to drop
+        self.close()
+        # PortAudio lists the devices once, when it starts, so it has to restart.
+        with contextlib.suppress(sd.PortAudioError):  # already stopped by a failed attempt
+            sd._terminate()
+        try:
+            sd._initialize()
+        except sd.PortAudioError as exc:
+            raise RuntimeError(f"could not restart audio: {exc}") from exc
+        self.open()
 
-    def _callback(self, indata, frames, time_info, status) -> None:
-        # This runs on the PortAudio thread. Keep it cheap: copy and return.
-        # Only input_overflow matters: it means PortAudio dropped incoming
-        # samples, so the recording has a hole in it and the transcription will
-        # be wrong for no visible reason. Other status flags are not about lost
-        # input and would only produce noise.
+    def _callback(self, indata, _frames, _time, status) -> None:
         if status.input_overflow:
-            self._overflowed = True
-
+            self.overflowed = True
+        self.last_block = time.monotonic()
         block = indata[:, 0].copy()
 
-        # Level tracking runs even when not recording, so the overlay can show
-        # live input. Fast attack and slow release is what makes a meter look
-        # responsive to speech but not jittery: it snaps up on a syllable and
-        # eases back down instead of flickering.
-        block_rms = float(np.sqrt(np.mean(block.astype(np.float64) ** 2)))
-        alpha = 0.55 if block_rms > self._live_level else 0.12
-        self._live_level += (block_rms - self._live_level) * alpha
+        # Fast attack and slow release, so the meter snaps up and eases down.
+        rms = float(np.sqrt(np.mean(block * block)))
+        self._level += (rms - self._level) * (0.55 if rms > self._level else 0.12)
 
-        # The wake word detector's tap. Contained, because an exception raised
-        # here would propagate into PortAudio's callback and kill the stream,
-        # taking dictation down with it over a fault in an optional feature.
         if self.on_block is not None:
-            with contextlib.suppress(Exception):
-                self.on_block(block)
+            self.on_block(block)
 
-        if not self._recording:
-            # Idle audio is kept so begin(preroll=True) can reach backwards.
-            # Under the lock because begin() drains this from another thread,
-            # and iterating a deque while it is appended to raises. An
-            # uncontended lock costs tens of nanoseconds against a 64ms budget.
-            with self._lock:
+        with self._lock:
+            if not self.recording:
                 self._preroll.append(block)
-            return
+            elif len(self._frames) * BLOCKSIZE < self.max_seconds * SAMPLE_RATE:
+                self._frames.append(block)
+            else:
+                self.hit_cap = True
+
+    def begin(self, preroll_seconds: float = 0.0) -> None:
+        """Start recording, opening with the last preroll_seconds of idle audio."""
+        blocks = math.ceil(preroll_seconds * SAMPLE_RATE / BLOCKSIZE)
         with self._lock:
-            if self._n_samples >= self.max_seconds * SAMPLE_RATE:
-                # Past the cap, keep discarding but record that we did. Losing
-                # audio without saying so is the worst possible behaviour: the
-                # user gets a transcription that just stops, with no clue why.
-                self._hit_cap = True
-                return
-            self._frames.append(block)
-            self._n_samples += len(block)
-            peak = float(np.abs(block).max())
-            if peak > self._peak:
-                self._peak = peak
-
-    def _recent(self, seconds: float | None) -> list[np.ndarray]:
-        """The tail of the idle buffer, at most `seconds` long.
-
-        Whole blocks only. Cutting mid-block to hit an exact duration would
-        save at most 64ms and cost a partial frame at the join, and the caller's
-        number is an estimate of detector latency rather than a precise edge.
-        Caller holds the lock.
-        """
-        if seconds is None:
-            return list(self._preroll)
-        wanted = max(0, int(seconds * SAMPLE_RATE))
-        kept: list[np.ndarray] = []
-        total = 0
-        for block in reversed(self._preroll):
-            if total >= wanted:
-                break
-            kept.append(block)
-            total += len(block)
-        kept.reverse()
-        return kept
-
-    def begin(self, preroll: bool = False,
-              preroll_seconds: float | None = None) -> None:
-        """Start accumulating audio. Safe to call when already recording.
-
-        With preroll=True the recording opens with recent idle audio already in
-        it. That is for the wake word, which only knows the phrase was spoken
-        after it has finished, by which point the user is usually a word into
-        their sentence.
-
-        How far back to reach matters more than it looks. The window has to
-        cover the detector's latency, so a word begun the instant the phrase
-        ended is not clipped, and it has to stop short of the phrase itself,
-        because audio containing "hey flow" gets transcribed and typed like any
-        other speech. preroll_seconds is that dividing line; None takes the
-        whole buffer, which is almost always too much.
-
-        Push-to-talk passes False on purpose. The key goes down before you
-        speak, so there is nothing to recover, and reaching backwards would
-        only fold in room noise or the tail of whatever was said last.
-        """
-        if self._stream is None:
-            self.open()
-        with self._lock:
-            self._frames.clear()
-            if preroll:
-                self._frames.extend(self._recent(preroll_seconds))
+            self._frames = list(self._preroll)[-blocks:] if blocks > 0 else []
             self._preroll.clear()
-            self._n_samples = sum(len(f) for f in self._frames)
-            self._peak = 0.0
-            self._overflowed = False
-            self._hit_cap = False
-            self._recording = True
+            self.overflowed = False
+            self.hit_cap = False
+            self.recording = True
 
     def end(self) -> np.ndarray | None:
-        """Stop and return the captured audio.
-
-        Returns None for anything shorter than min_seconds, which filters out
-        accidental taps of the hotkey.
-        """
+        """Stop, and return the audio, or None if it is shorter than min_seconds."""
         with self._lock:
-            self._recording = False
-            frames = list(self._frames)
-            self._frames.clear()
-            n = self._n_samples
-            self._n_samples = 0
-
-        if not frames or n < self.min_seconds * SAMPLE_RATE:
+            self.recording = False
+            frames, self._frames = self._frames, []
+        if not frames or len(frames) * BLOCKSIZE < self.min_seconds * SAMPLE_RATE:
             return None
-        return np.concatenate(frames).astype(np.float32, copy=False)
-
-    # --- introspection -------------------------------------------------
-
-    @property
-    def peak(self) -> float:
-        """Loudest sample seen this utterance, for a level meter."""
-        return self._peak
+        return np.concatenate(frames)
 
     @property
     def live_level(self) -> float:
-        """Smoothed current loudness as 0..1, for the overlay animation.
-
-        Scaled against level_ceiling and curved, so quiet speech still produces
-        visible travel rather than sitting flat against the floor. The ceiling
-        was 0.28 with a 0.65 curve, which put ordinary speech at roughly a
-        third of the meter's height: the display technically worked and looked
-        broken, which for a level meter is the same thing.
-        """
-        scaled = min(self._live_level / self.level_ceiling, 1.0)
-        return scaled**LEVEL_CURVE if scaled > 0 else 0.0
-
-    @property
-    def recording(self) -> bool:
-        """True while audio is being accumulated."""
-        return self._recording
-
-    @property
-    def overflowed(self) -> bool:
-        """True if PortAudio reported dropped input this utterance."""
-        return self._overflowed
-
-    @property
-    def hit_cap(self) -> bool:
-        """True if this utterance ran past max_seconds and lost the remainder."""
-        return self._hit_cap
+        """Smoothed loudness from 0 to 1, where level_ceiling is full scale."""
+        return min(self._level / self.level_ceiling, 1.0) ** LEVEL_CURVE
 
 
-class ClipStats(NamedTuple):
-    peak: float
-    rms: float
-    clipped_fraction: float
-
-    @property
-    def is_clipping(self) -> bool:
-        """Clipping squares off the waveform and destroys information.
-
-        Whisper copes with quiet audio far better than with clipped audio, so
-        this is worth surfacing rather than transcribing damaged input and
-        blaming the model for the result.
-        """
-        return self.clipped_fraction > 0.001
-
-    @property
-    def is_quiet(self) -> bool:
-        return self.peak < 0.03
-
-    def summary(self) -> str:
-        if self.is_clipping:
-            return f"CLIPPING ({self.clipped_fraction:.1%} of samples maxed out)"
-        if self.is_quiet:
-            return f"very quiet (peak {self.peak:.3f})"
-        return f"level ok (peak {self.peak:.2f})"
+def clipped_fraction(clip: np.ndarray) -> float:
+    """How much of a clip is maxed out. Clipped audio hurts accuracy badly."""
+    return float(np.mean(np.abs(clip) >= 0.999))
 
 
-def analyse(clip: np.ndarray) -> ClipStats:
-    """Measure level and clipping on a captured utterance."""
-    if clip.size == 0:
-        return ClipStats(0.0, 0.0, 0.0)
-    absolute = np.abs(clip)
-    return ClipStats(
-        peak=float(absolute.max()),
-        rms=float(np.sqrt(np.mean(clip.astype(np.float64) ** 2))),
-        clipped_fraction=float(np.count_nonzero(absolute >= 0.999) / absolute.size),
-    )
-
-
-def _resolve_device(device: str | int | None) -> int | None:
-    """Turn a device-name substring into an index, or pass through."""
-    if device is None or isinstance(device, int):
-        return device
-    needle = str(device).lower()
-    for idx, info in enumerate(sd.query_devices()):
-        if info["max_input_channels"] > 0 and needle in info["name"].lower():
-            return idx
-    raise MicError(
-        f"no input device matching {device!r}. Available inputs:\n"
-        + "\n".join(
-            f"  [{i}] {d['name']}"
-            for i, d in enumerate(sd.query_devices())
-            if d["max_input_channels"] > 0
-        )
-    )
-
-
-def list_input_devices() -> list[tuple[int, str]]:
+def input_devices() -> list[tuple[int, str]]:
     return [
-        (i, d["name"])
-        for i, d in enumerate(sd.query_devices())
-        if d["max_input_channels"] > 0
+        (index, info["name"])
+        for index, info in enumerate(sd.query_devices())
+        if info["max_input_channels"] > 0
     ]
+
+
+def _find_device(device: str | int | None) -> int | None:
+    """Turn part of a device name into its index."""
+    if not isinstance(device, str):
+        return device
+    devices = input_devices()
+    for index, name in devices:
+        if device.lower() in name.lower():
+            return index
+    available = "\n".join(f"  [{index}] {name}" for index, name in devices)
+    raise RuntimeError(f"no microphone matches {device!r}. Available:\n{available}")

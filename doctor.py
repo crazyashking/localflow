@@ -1,9 +1,7 @@
-"""Layer-by-layer diagnostic. Run this when dictation is not working.
+"""Find out which part of LocalFlow is not working: python doctor.py
 
-Checks each stage independently so the failing one is obvious, rather than
-having to guess which part of the chain is broken.
-
-  .venv\\Scripts\\python.exe doctor.py
+Checks the microphone, the keyboard hook and sending keys, one at a time.
+gate_check.py covers the model and the GPU.
 """
 
 from __future__ import annotations
@@ -12,157 +10,115 @@ import sys
 import threading
 import time
 
-problems: list[str] = []
+import numpy as np
+import win32con
+
+from localflow import audio, inject
+from localflow.config import Settings
+from localflow.hotkey import HotkeyListener, key_name
+
+LISTEN_SECONDS = 4
+KEY_SECONDS = 6
+UNASSIGNED_KEY = 0x88  # no keyboard has it and no program reacts to it
+
+SILENT_PEAK = 0.005
+QUIET_PEAK = 0.05
 
 
-def ok(msg: str) -> None:
-    print(f"  [ok]   {msg}")
+def ok(message: str) -> bool:
+    print(f"  [ok]   {message}")
+    return True
 
 
-def bad(msg: str, fix: str) -> None:
-    print(f"  [FAIL] {msg}")
-    print(f"         fix: {fix}")
-    problems.append(msg)
+def fail(message: str, fix: str) -> bool:
+    print(f"  [FAIL] {message}\n         {fix}")
+    return False
 
 
-print("=" * 70)
-print("LocalFlow doctor")
-print("=" * 70)
+def check_microphone(settings: Settings) -> bool:
+    print("\nMicrophone")
+    for index, name in audio.input_devices():
+        print(f"    [{index}] {name}")
+    try:
+        recorder = audio.Recorder(device=settings.input_device)
+        recorder.open()
+    except RuntimeError as exc:
+        return fail(str(exc), "Set input_device in settings.json to part of a name listed above.")
 
-# --- 1. settings -------------------------------------------------------
-print("\n[1] settings")
-from localflow import audio, hotkey  # noqa: E402
-from localflow.config import Settings  # noqa: E402
-from localflow.models import SAMPLE_RATE  # noqa: E402
-
-settings = Settings.load()
-print(f"  hotkey        {hotkey.key_name(settings.hotkey_vk)} (vk={settings.hotkey_vk}), "
-      f"suppress={settings.hotkey_suppress}")
-print(f"  input_device  {settings.input_device!r}")
-print(f"  inject_method {settings.inject_method}")
-
-# --- 2. microphone -----------------------------------------------------
-print("\n[2] microphone")
-devices = audio.list_input_devices()
-if not devices:
-    bad("no input devices found at all", "check Windows Sound settings")
-else:
-    for idx, name in devices:
-        print(f"    [{idx}] {name}")
-
-recorder = None
-try:
-    recorder = audio.Recorder(device=settings.input_device)
-    recorder.open()
-    ok("microphone stream opened")
-except Exception as exc:
-    bad(f"could not open microphone: {exc}",
-        "set input_device in settings.json to a name substring, e.g. \"Brio\"")
-
-if recorder is not None:
-    print("\n  Recording 4 seconds. SAY SOMETHING NOW, out loud.")
+    print(f"\n  Recording for {LISTEN_SECONDS} seconds. Say something now.")
     recorder.begin()
-    for _ in range(40):
+    for _ in range(LISTEN_SECONDS * 10):
         time.sleep(0.1)
-        bar = int(min(recorder.peak, 1.0) * 45)
-        sys.stdout.write(f"\r  level |{'#' * bar}{'.' * (45 - bar)}| peak={recorder.peak:.3f}")
-        sys.stdout.flush()
+        print(f"\r  level |{'#' * int(recorder.live_level * 45):.<45}|", end="", flush=True)
     clip = recorder.end()
+    recorder.close()
     print()
 
     if clip is None:
-        bad("no audio captured", "the stream returned nothing; try a different input_device")
-    else:
-        stats = audio.analyse(clip)
-        print(f"  captured {len(clip) / SAMPLE_RATE:.1f}s  peak={stats.peak:.4f}  "
-              f"rms={stats.rms:.4f}  clipped={stats.clipped_fraction:.2%}")
-        if stats.peak < 0.005:
-            bad("microphone is essentially silent",
-                "check the mic is not muted, is the default device, and that "
-                "Windows Settings > Privacy > Microphone allows desktop apps")
-        elif stats.is_clipping:
-            bad(f"microphone is CLIPPING ({stats.clipped_fraction:.1%} of samples maxed out)",
-                "lower Input volume in Settings > System > Sound > your mic (try 60-75), "
-                "or move slightly further from the mic. Clipped audio hurts accuracy "
-                "more than quiet audio does")
-        elif stats.is_quiet:
-            print("  [warn] very quiet. Raise the mic level in Windows Sound settings.")
-            ok("some audio captured")
-        else:
-            ok(f"microphone is capturing audio, {stats.summary()}")
+        return fail("no audio arrived", "Try a different input_device.")
+    peak = float(np.abs(clip).max())
+    clipped = audio.clipped_fraction(clip)
+    if peak < SILENT_PEAK:
+        return fail(
+            "the microphone is silent",
+            "Check that it is not muted, and that desktop apps may use it in\n"
+            "         Windows Settings > Privacy & security > Microphone.",
+        )
+    if clipped > audio.CLIPPING_LIMIT:
+        return fail(
+            f"the microphone is clipping ({clipped:.1%} of samples maxed out)",
+            "Lower its input volume in Windows Sound settings (try 60-75).",
+        )
+    if peak < QUIET_PEAK:
+        print("  [warn] very quiet. Raise the input volume in Windows Sound settings.")
+    return ok(f"recording, peak level {peak:.2f}")
 
-# --- 3. keyboard hook --------------------------------------------------
-print("\n[3] keyboard hook")
-hits = {"press": 0, "release": 0}
-listener = hotkey.HotkeyListener(
-    vk=settings.hotkey_vk,
-    on_press=lambda: hits.__setitem__("press", hits["press"] + 1),
-    on_release=lambda: hits.__setitem__("release", hits["release"] + 1),
-    suppress=settings.hotkey_suppress,
-)
-thread = threading.Thread(target=listener.run, daemon=True)
-thread.start()
-for _ in range(50):
-    if listener.running:
-        break
-    time.sleep(0.02)
 
-if not listener.running:
-    bad("keyboard hook failed to install",
-        "another app may be blocking low-level hooks; try closing overlay/macro tools")
-else:
-    ok("hook installed")
-    key = hotkey.key_name(settings.hotkey_vk)
-    print(f"\n  Press and release {key} a few times over the next 6 seconds.")
-    print("  IMPORTANT: keep this console window focused.")
-    for _ in range(60):
-        time.sleep(0.1)
-        sys.stdout.write(f"\r  events={listener.events_seen}  "
-                         f"press={hits['press']}  release={hits['release']}   ")
-        sys.stdout.flush()
-    print()
-    if listener.events_seen == 0:
-        bad("hook saw no keyboard events at all",
-            "a security/anti-cheat tool is likely blocking the hook")
-    elif hits["press"] == 0:
-        bad(f"saw {listener.events_seen} key events but never {key}",
-            "you may be pressing the wrong key. Change hotkey_vk in settings.json "
-            "(162=Left Ctrl, 163=Right Ctrl, 165=Right Alt, 145=Scroll Lock)")
-    else:
-        ok(f"{key} detected ({hits['press']} press, {hits['release']} release)")
+def check_keys(settings: Settings) -> bool:
+    print("\nKeyboard hook")
+    key = key_name(settings.hotkey_vk)
+    presses = []
+    listener = HotkeyListener(
+        vk=settings.hotkey_vk,
+        on_press=lambda: presses.append(time.monotonic()),
+        on_release=lambda: None,
+        suppress=settings.hotkey_suppress,
+    )
+    threading.Thread(target=listener.run, daemon=True).start()
+    if not listener.running.wait(timeout=2):
+        return fail("the keyboard hook did not install", "Close overlay and macro tools.")
+    ok("installed")
+
+    print("\nSending keys")
+    try:
+        inject.send([
+            inject.key_event(vk=UNASSIGNED_KEY),
+            inject.key_event(vk=UNASSIGNED_KEY, flags=win32con.KEYEVENTF_KEYUP),
+        ])
+    except OSError as exc:
+        listener.stop()
+        return fail(str(exc), "Another program is blocking simulated input.")
+    ok("Windows accepted a simulated key press")
+
+    print(f"\n  Press and release {key} a few times in the next {KEY_SECONDS} seconds.")
+    time.sleep(KEY_SECONDS)
     listener.stop()
+    if presses:
+        return ok(f"{key} pressed {len(presses)} time(s)")
+    if listener.events_seen > 2:  # more than the two sent above
+        return fail(f"saw other keys, and never {key}", "Check hotkey_vk in settings.json.")
+    return fail("saw no key presses", "Security or anti-cheat software may be blocking the hook.")
 
-if recorder is not None:
-    recorder.close()
 
-# --- 4. injection ------------------------------------------------------
-print("\n[4] text injection")
-try:
-    import ctypes
+def main() -> int:
+    settings = Settings.load()
+    results = [check_microphone(settings), check_keys(settings)]
+    if not all(results):
+        return 1
+    print("\nNo problems found. If dictation still does nothing, click into a text field\n"
+          "first and then hold the hotkey: text goes to whichever window has focus.")
+    return 0
 
-    from localflow import inject
 
-    size = ctypes.sizeof(inject._INPUT)
-    expected = inject._EXPECTED_INPUT_SIZE
-    if size != expected:
-        bad(f"INPUT struct is {size} bytes, must be {expected}",
-            "inject.py struct layout regressed")
-    else:
-        ok("INPUT struct size correct (SendInput will be accepted)")
-    ok(f"clipboard restorable right now: {inject.clipboard_is_restorable()}")
-except Exception as exc:
-    bad(f"injection layer error: {exc}", "see traceback")
-
-# --- summary -----------------------------------------------------------
-print("\n" + "=" * 70)
-if problems:
-    print(f"{len(problems)} problem(s) found:")
-    for p in problems:
-        print(f"  - {p}")
-else:
-    print("No problems found. All four layers work.")
-    print("If dictation still does nothing, the text is probably going to a")
-    print("different window than you expect: click into a text field FIRST,")
-    print("then hold the hotkey.")
-print("=" * 70)
-raise SystemExit(1 if problems else 0)
+if __name__ == "__main__":
+    sys.exit(main())

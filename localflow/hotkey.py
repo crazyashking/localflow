@@ -1,19 +1,8 @@
-"""Global push-to-talk hotkey via a WH_KEYBOARD_LL hook.
+"""Global push-to-talk key, through a low-level keyboard hook.
 
-Implemented directly on ctypes rather than the `keyboard` package, which is
-effectively unmaintained and known to drop events. This needs no administrator
-rights.
-
-Two things matter for correctness:
-
-  * The hook procedure runs on the thread that installed it and blocks the
-    entire system's input queue while it executes. If it is slow, Windows
-    silently unhooks it. So the callbacks here only ever flip a flag or hand
-    work to another thread. Never transcribe inside a callback.
-
-  * Events we synthesise ourselves (inject.py sends Ctrl+V) come back through
-    this hook flagged as injected. We ignore those, otherwise typing the
-    transcription could retrigger the hotkey.
+The hook procedure runs on the thread that installed it and holds up every key
+press on the machine until it returns, so callbacks must only hand work off.
+Windows silently removes a hook that is too slow.
 """
 
 from __future__ import annotations
@@ -23,24 +12,13 @@ import threading
 from collections.abc import Callable
 from ctypes import wintypes
 
+import win32api
+import win32con
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
-WH_KEYBOARD_LL = 13
-WM_KEYDOWN = 0x0100
-WM_KEYUP = 0x0101
-WM_SYSKEYDOWN = 0x0104
-WM_SYSKEYUP = 0x0105
-WM_QUIT = 0x0012
 LLKHF_INJECTED = 0x10
-
-# Our own message, asking the hook thread to tear the hook down and install a
-# fresh one. A hook can only be installed and removed from the thread that owns
-# it, so a reinstall has to be posted there rather than called across threads.
-WM_REHOOK = 0x0400 + 17  # WM_USER + 17
-
-HC_ACTION = 0
-
+WM_REHOOK = win32con.WM_USER + 17
 LRESULT = ctypes.c_ssize_t
 
 
@@ -50,30 +28,22 @@ class KBDLLHOOKSTRUCT(ctypes.Structure):
         ("scanCode", wintypes.DWORD),
         ("flags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+        ("dwExtraInfo", ctypes.c_void_p),
     ]
 
 
-HOOKPROC = ctypes.CFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 
 user32.SetWindowsHookExW.argtypes = (ctypes.c_int, HOOKPROC, wintypes.HINSTANCE, wintypes.DWORD)
 user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = (wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
 user32.CallNextHookEx.restype = LRESULT
 user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
-user32.UnhookWindowsHookEx.restype = wintypes.BOOL
 user32.GetMessageW.argtypes = (
     ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
 )
-user32.GetMessageW.restype = wintypes.BOOL
-user32.PostThreadMessageW.argtypes = (
-    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
-)
-user32.PostThreadMessageW.restype = wintypes.BOOL
 
-
-# Common virtual-key codes, for settings.json readability.
-VK_NAMES = {
+KEY_NAMES = {
     0xA2: "Left Ctrl",
     0xA3: "Right Ctrl",
     0xA0: "Left Shift",
@@ -88,14 +58,11 @@ VK_NAMES = {
 
 
 def key_name(vk: int) -> str:
-    return VK_NAMES.get(vk, f"VK 0x{vk:02X}")
+    return KEY_NAMES.get(vk, f"VK 0x{vk:02X}")
 
 
 class HotkeyListener:
-    """Calls on_press when the key goes down and on_release when it comes up.
-
-    Key repeat is collapsed, so holding the key fires on_press exactly once.
-    """
+    """Calls on_press and on_release once each per hold, however long it lasts."""
 
     def __init__(
         self,
@@ -104,126 +71,88 @@ class HotkeyListener:
         on_release: Callable[[], None],
         suppress: bool = True,
         allow_injected: bool = False,
+        report: Callable[[str], None] = print,
     ):
         self.vk = vk
         self.on_press = on_press
         self.on_release = on_release
         self.suppress = suppress
-        # Only the self-test sets this. In normal use, synthesised events must
-        # be ignored so that injecting the transcription cannot retrigger the
-        # hotkey.
+        # Synthetic keys are ignored so that typing a transcription cannot press
+        # the hotkey. Tests turn this on to press it themselves.
         self.allow_injected = allow_injected
+        self.report = report
+        self.running = threading.Event()
         self.events_seen = 0
-        self.rehooks = 0
 
         self._hook = None
-        self._thread_id: int | None = None
+        self._thread_id = 0
         self._down = False
-        self._running = threading.Event()
-        # Held so CPython does not garbage-collect the trampoline while
-        # Windows still holds a pointer to it.
+        # Windows keeps a pointer to this, so it has to outlive the hook.
         self._proc = HOOKPROC(self._hook_proc)
 
-    def _hook_proc(self, ncode: int, wparam: int, lparam: int) -> int:
-        if ncode != HC_ACTION:
-            return user32.CallNextHookEx(self._hook, ncode, wparam, lparam)
-
-        kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-        self.events_seen += 1
-
-        # Ignore anything we synthesised ourselves.
-        if (kb.flags & LLKHF_INJECTED) and not self.allow_injected:
-            return user32.CallNextHookEx(self._hook, ncode, wparam, lparam)
-
-        if kb.vkCode == self.vk:
-            if wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                if not self._down:
-                    self._down = True
-                    self._safe(self.on_press)
-                if self.suppress:
-                    return 1
-            elif wparam in (WM_KEYUP, WM_SYSKEYUP):
-                if self._down:
-                    self._down = False
-                    self._safe(self.on_release)
-                if self.suppress:
-                    return 1
-
-        return user32.CallNextHookEx(self._hook, ncode, wparam, lparam)
-
-    @staticmethod
-    def _safe(fn: Callable[[], None]) -> None:
-        # An exception escaping into the Windows hook chain would be fatal, so
-        # callbacks are contained here.
-        try:
-            fn()
-        except Exception as exc:
-            print(f"[hotkey] callback error: {exc!r}")
-
     def run(self) -> None:
-        """Install the hook and pump messages. Blocks until stop() is called."""
-        self._thread_id = kernel32.GetCurrentThreadId()
-        self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
-        if not self._hook:
-            raise OSError(f"SetWindowsHookExW failed (err {ctypes.get_last_error()})")
-
-        self._running.set()
+        """Install the hook and pump messages until stop()."""
+        self._thread_id = win32api.GetCurrentThreadId()
+        self._hook = self._install()
+        self.running.set()
         msg = wintypes.MSG()
         try:
-            while True:
-                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-                if ret in (0, -1):  # WM_QUIT, or error
-                    break
+            while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_REHOOK:
                     self._reinstall()
         finally:
-            self._running.clear()
+            self.running.clear()
             user32.UnhookWindowsHookEx(self._hook)
-            self._hook = None
 
-    def _reinstall(self) -> None:
-        """Swap in a fresh hook. Runs on the hook thread, via rehook().
-
-        Windows drops a low-level keyboard hook across a sleep, and it does so
-        without telling anyone: no message arrives, the thread stays alive, and
-        the hook simply stops firing. The app looks perfectly healthy while no
-        keypress reaches it, so the only fix is to install a new one and throw
-        the old handle away.
-
-        The old hook is released after the new one is in, so a keypress landing
-        during the swap still has somewhere to go.
-        """
-        fresh = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._proc, None, 0)
-        if not fresh:
-            print(f"[hotkey] could not reinstall the hook "
-                  f"(err {ctypes.get_last_error()}); the old one is still in place")
-            return
-        old, self._hook = self._hook, fresh
-        if old:
-            user32.UnhookWindowsHookEx(old)
-        # A key held at the moment the machine slept never delivered its key-up,
-        # so the release is delivered here instead. Clearing the flag alone was
-        # not enough: the handler only fires on_release when it believes the key
-        # is down, so the real key-up was then ignored too and the recording it
-        # started never closed. The app sat in "recording" with the overlay lit
-        # and an empty room filling the buffer until the next press, which threw
-        # the captured audio away and started again.
-        was_down, self._down = self._down, False
-        if was_down:
-            self._safe(self.on_release)
-        self.rehooks += 1
-
-    def rehook(self) -> bool:
-        """Ask the hook thread to reinstall. Safe to call from any thread."""
-        if self._thread_id is None or not self._running.is_set():
-            return False
-        return bool(user32.PostThreadMessageW(
-            self._thread_id, WM_REHOOK, 0, 0))
+    def rehook(self) -> None:
+        """Replace the hook. Windows drops it across a sleep and reports nothing."""
+        # Posted, because a hook belongs to the thread that installed it.
+        win32api.PostThreadMessage(self._thread_id, WM_REHOOK, 0, 0)
 
     def stop(self) -> None:
-        if self._thread_id is not None:
-            user32.PostThreadMessageW(self._thread_id, WM_QUIT, 0, 0)
+        if self.running.is_set():
+            win32api.PostThreadMessage(self._thread_id, win32con.WM_QUIT, 0, 0)
 
-    @property
-    def running(self) -> bool:
-        return self._running.is_set()
+    def _install(self) -> int:
+        hook = user32.SetWindowsHookExW(win32con.WH_KEYBOARD_LL, self._proc, None, 0)
+        if not hook:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return hook
+
+    def _reinstall(self) -> None:
+        try:
+            old, self._hook = self._hook, self._install()
+        except OSError as exc:
+            self.report(f"\n[hotkey] could not reinstall the hook: {exc}")
+            return
+        user32.UnhookWindowsHookEx(old)
+        # A key held when the machine slept never sent its key-up, and the
+        # recording it started is still waiting for one.
+        if self._down:
+            self._down = False
+            self._call(self.on_release)
+
+    def _hook_proc(self, code: int, wparam: int, lparam: int) -> int:
+        if code == win32con.HC_ACTION:
+            key = KBDLLHOOKSTRUCT.from_address(lparam)
+            if self._handle(wparam, key):
+                return 1  # swallowed
+        return user32.CallNextHookEx(self._hook, code, wparam, lparam)
+
+    def _handle(self, message: int, key: KBDLLHOOKSTRUCT) -> bool:
+        """Process one key event. True if the focused app should not see it."""
+        self.events_seen += 1
+        if key.vkCode != self.vk or (key.flags & LLKHF_INJECTED and not self.allow_injected):
+            return False
+        down = message in (win32con.WM_KEYDOWN, win32con.WM_SYSKEYDOWN)
+        if down != self._down:  # a held key repeats its key-down
+            self._down = down
+            self._call(self.on_press if down else self.on_release)
+        return self.suppress
+
+    def _call(self, callback: Callable[[], None]) -> None:
+        # An exception here would lose the hook's return value.
+        try:
+            callback()
+        except Exception as exc:
+            self.report(f"\n[hotkey] callback error: {exc!r}")
