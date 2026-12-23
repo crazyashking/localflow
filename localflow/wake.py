@@ -189,24 +189,17 @@ def ensure_models(phrase: str = DEFAULT_PHRASE) -> dict[str, Path]:
     them" is exactly the event the pin exists to catch.
     """
     target = resolve_phrase(phrase)
+    specs = dict(FEATURE_MODELS)
+    if isinstance(target, WakeSpec):
+        specs["wakeword"] = target
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    _fetch_and_verify(specs.values())
+    paths = {role: spec.path for role, spec in specs.items()}
     if isinstance(target, Path):
-        # A model we trained. The feature extractors underneath it are still
-        # upstream downloads, so those are still fetched and verified.
-        paths = ensure_feature_models()
+        # Trained locally, so there was nothing to download for it. The feature
+        # models underneath are upstream files either way.
         paths["wakeword"] = target
-        return paths
-
-    needed = {**FEATURE_MODELS, "wakeword": target}
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    _fetch_and_verify(needed.values())
-    return {role: spec.path for role, spec in needed.items()}
-
-
-def ensure_feature_models() -> dict[str, Path]:
-    """Fetch and verify only the shared front end, for a locally trained model."""
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    _fetch_and_verify(FEATURE_MODELS.values())
-    return {role: spec.path for role, spec in FEATURE_MODELS.items()}
+    return paths
 
 
 def _fetch_and_verify(specs: Iterable[WakeSpec]) -> None:
@@ -284,7 +277,6 @@ class WakeListener:
         self._last_fire = 0.0
         self._above = 0
 
-        self.detections = 0
         self.frames_seen = 0
         # Most recent score, for the live meter in bench/demo_wake.py. Tuning
         # wake_threshold by eye needs to show what the model actually returns,
@@ -300,6 +292,8 @@ class WakeListener:
         # Set while the app is recording. Detection pauses then, so saying the
         # wake word inside your own dictation cannot start a second recording.
         self._muted = threading.Event()
+        # Asks the detector thread to forget what it heard before the mute.
+        self._reset_due = threading.Event()
         self.dropped_frames = 0
 
     # --- setup ------------------------------------------------------------
@@ -366,6 +360,13 @@ class WakeListener:
             self._running.clear()
 
     def _process(self, block: np.ndarray) -> None:
+        assert self._model is not None and self._model_name is not None
+        if self._reset_due.is_set():
+            self._reset_due.clear()
+            self._model.reset()
+            self._leftover = np.empty(0, dtype=np.int16)
+            self._above = 0
+
         # The mic delivers 1024-sample blocks and the detector wants 1280, so
         # carry the remainder rather than zero-padding, which would inject a
         # silent gap into the middle of the phrase being scored.
@@ -375,7 +376,6 @@ class WakeListener:
         if n_frames == 0:
             return
 
-        assert self._model is not None and self._model_name is not None
         for i in range(n_frames):
             frame = buffer[i * FRAME_SAMPLES : (i + 1) * FRAME_SAMPLES]
             # Scored one 80ms frame at a time, with no `patience` argument.
@@ -405,7 +405,6 @@ class WakeListener:
                 continue
             self._last_fire = now
             self._above = 0
-            self.detections += 1
             self._fire()
 
     def _fire(self) -> None:
@@ -426,7 +425,6 @@ class WakeListener:
         detection for audio the user has already finished speaking.
         """
         self._muted.set()
-        self._leftover = np.empty(0, dtype=np.int16)
         while True:
             try:
                 self._queue.get_nowait()
@@ -434,8 +432,13 @@ class WakeListener:
                 break
 
     def unmute(self) -> None:
-        if self._model is not None:
-            self._model.reset()
+        """Listen again, from a clean slate.
+
+        The reset itself is left to the detector thread. It takes about 35ms,
+        and a hotkey tap that ends an utterance arrives here on the keyboard
+        hook, where every key press on the machine would wait for it.
+        """
+        self._reset_due.set()
         self._muted.clear()
 
     def stop(self) -> None:

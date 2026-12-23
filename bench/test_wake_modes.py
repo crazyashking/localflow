@@ -1,6 +1,6 @@
 """Drive all three wake-word end modes without a microphone or a voice.
 
-The wake word itself is measured in test_wake.py. What this file checks is the
+The wake word itself is measured by eval_wake.py. What this file checks is the
 state machine around it, which is where the bugs actually live: one key that
 means "start" while idle and "finish" while recording, a release event that
 must not be processed twice, and a detector that has to stop listening while
@@ -50,8 +50,14 @@ class _Status:
 class _StubModel:
     """Stand-in for openwakeword.model.Model, scoring nothing."""
 
+    def __init__(self) -> None:
+        self.resets = 0
+
     def reset(self) -> None:
-        pass
+        self.resets += 1
+
+    def predict(self, frame: np.ndarray) -> dict[str, float]:
+        return {"stub": 0.0}
 
 
 def speech(n: int = 1024, amplitude: float = 0.25) -> np.ndarray:
@@ -76,12 +82,11 @@ def build(**overrides) -> tuple[DictationApp, list]:
     queued: list = []
     application = DictationApp(settings, on_status=lambda s, d: None)
     # The detector needs a loaded-looking model for mute/unmute bookkeeping,
-    # but must never load one or score anything here. reset() exists because
-    # unmute() calls it to clear openWakeWord's internal audio history.
+    # but must never load one or score anything here.
     application.wake._model = _StubModel()
     application.wake._model_name = "stub"
     # Capture what would have been transcribed instead of touching the GPU.
-    application._jobs = type("Q", (), {"put": lambda _self, clip: queued.append(clip)})()
+    application._jobs = type("Q", (), {"put": lambda _self, job: queued.append(job)})()
     return application, queued
 
 
@@ -132,6 +137,13 @@ app._on_press()                           # the tap that ends it
 check("hotkey tap ended the recording", not app.recorder.recording)
 check("clip was queued", len(queued) == 1, f"({len(queued)})")
 check("detector listening again", not app.wake.muted)
+check("the job says the wake word started it", queued[0][1].startswith("wake "),
+      f"({queued[0][1]!r})")
+# The reset is 35ms of model work and this path runs on the keyboard hook, so
+# it has to wait for the detector's own thread.
+check("the hotkey thread does not reset the model", app.wake._model.resets == 0)
+app.wake._process(np.zeros(1280, dtype=np.int16))
+check("the detector resets it before scoring again", app.wake._model.resets == 1)
 
 # The key-up after that tap must not be processed as a push-to-talk release.
 app._on_release()
@@ -157,6 +169,29 @@ check("endpointer says close after the silence window", closed)
 app._finish_wake_utterance("closed after silence")
 check("recording stopped", not app.recorder.recording)
 check("clip was queued", len(queued) == 1, f"({len(queued)})")
+
+# The detector fires on its own now and then. Nothing is said, the silence timer
+# closes the recording, and Whisper used to be handed two seconds of room noise
+# and type whatever it made of it.
+app, queued = build(wake_end_mode="silence", wake_endpoint_silence=0.1)
+app.recorder._stream = object()
+states: list[tuple[str, str]] = []
+app.on_status = lambda state, detail: states.append((state, detail))
+app._endpointer.min_utterance_seconds = 0.1
+watcher = threading.Thread(target=app._watch_endpoint, daemon=True)
+app._on_wake()
+for _ in range(40):
+    app.recorder._callback(quiet(), 1024, None, _Status())
+watcher.start()
+deadline = time.monotonic() + 3.0
+while app.recorder.recording and time.monotonic() < deadline:
+    time.sleep(0.02)
+app._stopping.set()
+watcher.join(timeout=2)
+check("a wake with nothing said closes itself", not app.recorder.recording)
+check("and is thrown away, not transcribed", len(queued) == 0, f"({len(queued)})")
+check("and says so", states[-1] == ("ready", "nothing said"), f"({states[-1]})")
+check("and the detector is listening again", not app.wake.muted)
 
 # "silence" promises fully hands free, so the key must do nothing at all while a
 # wake utterance is running. It used to fall through to the push-to-talk release,
@@ -185,6 +220,7 @@ for _ in range(20):
     app.recorder._callback(speech(), 1024, None, _Status())
 app._on_release()
 check("and its release is processed normally", len(queued) == 2, f"({len(queued)})")
+check("and the job says the hotkey started it", queued[1][1] == "hotkey", f"({queued[1][1]!r})")
 
 # An empty hold is still dropped rather than sent to the GPU.
 app._on_press()
@@ -210,8 +246,8 @@ check("idle audio fills the buffer to its capacity",
 app._on_wake()
 for _ in range(10):
     app.recorder._callback(speech(), 1024, None, _Status())
-app._finish_wake_utterance("")
-clip = queued[0]
+app._finish_wake_utterance("closed after silence")
+clip = queued[0][0]
 taken = len(clip) - 10 * 1024
 wanted = app.settings.wake_preroll_seconds * SAMPLE_RATE
 check("a wake recording reaches back far enough to cover detector lag",
@@ -235,8 +271,8 @@ app2._on_press()
 for _ in range(10):
     app2.recorder._callback(speech(), 1024, None, _Status())
 app2._on_release()
-check("push-to-talk takes no pre-roll", len(queued2[0]) == 10 * 1024,
-      f"({len(queued2[0])} samples, expected {10 * 1024})")
+check("push-to-talk takes no pre-roll", len(queued2[0][0]) == 10 * 1024,
+      f"({len(queued2[0][0])} samples, expected {10 * 1024})")
 
 # --- re-entrancy -------------------------------------------------------------
 
@@ -259,13 +295,13 @@ check("still exactly one utterance in flight", len(queued) == 0)
 # worker was still decoding. The barrier holds both threads at the check so the
 # interleaving happens on every run rather than once in a while.
 app, queued = build(wake_end_mode="both")
-states: list[str] = []
-app.on_status = lambda state, detail: states.append(state)
+reported: list[str] = []
+app.on_status = lambda state, detail: reported.append(state)
 app.recorder._stream = object()
 app._on_wake()
 for _ in range(30):
     app.recorder._callback(speech(), 1024, None, _Status())
-states.clear()
+reported.clear()
 
 both_checked = threading.Barrier(2)
 real_is_set = app._wake_active.is_set
@@ -294,7 +330,7 @@ for racer in racers:
 check("two threads closing one utterance queue it once",
       len(queued) == 1, f"({len(queued)})")
 check("and report exactly one state change",
-      states == ["transcribing"], f"({states})")
+      reported == ["transcribing"], f"({reported})")
 
 # --- naming a phrase ---------------------------------------------------------
 #

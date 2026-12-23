@@ -72,8 +72,8 @@ DEFAULTS: dict[str, Any] = {
     # Either a phrase openWakeWord ships a pretrained model for (hey_jarvis,
     # alexa, hey_mycroft) or the filename of a model in models/wake/custom,
     # which is where a run of training/ puts one. hey_flow is trained by this
-    # project and ships in the repo, so it needs no download and works from a
-    # fresh clone; training/ is the recipe if you want your own phrase.
+    # project and ships in the repo. Every phrase also needs openWakeWord's two
+    # shared feature models, 2.4 MB, fetched once on the first run.
     "wake_phrase": "hey_flow",
     # Score a frame must reach to count. Raise it if the wake word fires on
     # its own, lower it if it ignores you.
@@ -188,8 +188,8 @@ class Settings:
         if not path.exists():
             return cls()
         try:
-            return cls(json.loads(path.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, OSError) as exc:
+            return cls(_read(path))
+        except (ValueError, OSError) as exc:
             # A broken settings file should degrade to defaults, never crash
             # the app on startup.
             print(f"[config] could not read {path.name} ({exc}); using defaults")
@@ -209,18 +209,28 @@ class Settings:
         happened. Re-reading here means an edit and a drag can coexist.
         """
         path = path or SETTINGS_PATH
-        on_disk: dict[str, Any] = {}
-        if path.exists():
-            try:
-                on_disk = json.loads(path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                # A file too broken to read is one this write replaces. load()
-                # has already warned about it by the time anything can save.
-                on_disk = {}
+        try:
+            on_disk = _read(path) if path.exists() else {}
+        except ValueError as exc:
+            # Usually one missing comma in a hand edit. Replacing the file here
+            # would throw away every other setting in it.
+            raise OSError(f"{path.name} is not valid JSON, left as it is ({exc})") from exc
         merged = {**DEFAULTS, **on_disk,
                   **{k: self._data[k] for k in self._dirty}}
         path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
         self._dirty.clear()
+
+
+def _read(path: Path) -> dict[str, Any]:
+    """Parse a settings file, raising ValueError for anything unusable.
+
+    utf-8-sig because PowerShell and older Notepad write a byte order mark,
+    which plain utf-8 passes through and the JSON parser then rejects.
+    """
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return data
 
 
 def write_default_settings(path: Path | None = None) -> Path:
@@ -237,8 +247,8 @@ def write_default_settings(path: Path | None = None) -> Path:
         return path
 
     try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
+        current = _read(path)
+    except (ValueError, OSError):
         return path  # load() already warned and fell back to defaults
 
     missing = {k: v for k, v in DEFAULTS.items() if k not in current}

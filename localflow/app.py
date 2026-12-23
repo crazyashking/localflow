@@ -67,7 +67,8 @@ class DictationApp:
         )
         self.log = TranscriptLog(settings.transcript_dir, enabled=settings.save_transcripts)
 
-        self._jobs: queue.Queue[np.ndarray | None] = queue.Queue()
+        # Each job is a clip and what started it, for the transcript.
+        self._jobs: queue.Queue[tuple[np.ndarray, str] | None] = queue.Queue()
         self._worker: threading.Thread | None = None
         self._listener: hotkey.HotkeyListener | None = None
         self._stopping = threading.Event()
@@ -83,6 +84,7 @@ class DictationApp:
         # the silence timer run on different threads and can reach it together.
         self._wake_lock = threading.Lock()
         self._swallow_release = False
+        self._wake_score = 0.0
         self._endpointer = SilenceEndpointer(
             silence_seconds=settings.wake_endpoint_silence
         )
@@ -185,7 +187,7 @@ class DictationApp:
 
         self._close_recording()
 
-    def _close_recording(self, empty_detail: str = "too short, ignored") -> None:
+    def _close_recording(self, trigger: str = "hotkey") -> None:
         """Stop the recorder and queue whatever it captured.
 
         Shared by the hotkey release and by the wake word's endpointer, so both
@@ -205,10 +207,10 @@ class DictationApp:
                   f"if you need longer.\n")
 
         if clip is None:
-            self._status("ready", empty_detail)
+            self._status("ready", "too short, ignored")
             return
         self._status("transcribing", f"{len(clip) / SAMPLE_RATE:.1f}s captured")
-        self._jobs.put(clip)
+        self._jobs.put((clip, trigger))
 
     # --- wake word --------------------------------------------------------
 
@@ -225,6 +227,7 @@ class DictationApp:
             # could contain the wake phrase and start a second recording inside
             # the first.
             self.wake.mute()
+            self._wake_score = self.wake.last_score
 
         # The detector only knows the phrase was spoken once it has finished,
         # and people run straight into their sentence, so the recording reaches
@@ -243,8 +246,12 @@ class DictationApp:
             detail = f"listening, {self.settings.wake_endpoint_silence:.1f}s silence ends it"
         self._status("recording", detail)
 
-    def _finish_wake_utterance(self, reason: str) -> None:
+    def _finish_wake_utterance(self, reason: str, heard: bool = True) -> None:
         """Close a wake-started recording, whatever ended it.
+
+        With heard=False the recording is thrown away. The detector fires on
+        its own now and then, and Whisper given two seconds of a quiet room
+        invents a sentence, which was then typed into whatever had focus.
 
         In "both" mode the two things that can end one live on different
         threads, so the check and the clear are taken together. Reading the flag
@@ -258,14 +265,14 @@ class DictationApp:
             if not self._wake_active.is_set():
                 return
             self._wake_active.clear()
-        heard = self._endpointer.heard_speech
-        self._close_recording(
-            empty_detail="nothing said" if not heard else "too short, ignored"
-        )
+        if heard:
+            self._close_recording(trigger=f"wake {self._wake_score:.2f}")
+        else:
+            self.recorder.end()
+            self._status("ready", "nothing said")
         if self.wake is not None:
             self.wake.unmute()
-        if reason:
-            print(f"\n[wake] {reason}")
+        print(f"\n[wake] {reason}")
 
     def _watch_endpoint(self) -> None:
         """Close a wake-started utterance once the user stops talking.
@@ -282,22 +289,24 @@ class DictationApp:
                 and self.settings.wake_end_mode != "hotkey"
                 and self._endpointer.update(self.recorder.live_level, time.monotonic())
             ):
-                self._finish_wake_utterance("closed after silence")
+                self._finish_wake_utterance(
+                    "closed after silence", heard=self._endpointer.heard_speech
+                )
             time.sleep(ENDPOINT_POLL_SECONDS)
 
     # --- worker -----------------------------------------------------------
 
     def _run_worker(self) -> None:
         while True:
-            clip = self._jobs.get()
-            if clip is None:
+            job = self._jobs.get()
+            if job is None:
                 break
             try:
-                self._handle(clip)
+                self._handle(*job)
             except Exception as exc:
                 self._status("error", repr(exc))
 
-    def _handle(self, clip: np.ndarray) -> None:
+    def _handle(self, clip: np.ndarray, trigger: str = "hotkey") -> None:
         stats = audio.analyse(clip)
         if stats.is_clipping and not self._warned_clipping:
             self._warned_clipping = True
@@ -315,11 +324,17 @@ class DictationApp:
             self._status("ready", reason)
             return
 
-        method = inject.inject(
-            result.text,
-            method=self.settings.inject_method,
-            paste_threshold=self.settings.paste_threshold_chars,
-        )
+        failure = None
+        try:
+            method = inject.inject(
+                result.text,
+                method=self.settings.inject_method,
+                paste_threshold=self.settings.paste_threshold_chars,
+            )
+        except OSError as exc:
+            # Windows refused the keystrokes. The words still go in the
+            # transcript, so they can be copied out of there.
+            method, failure = "not inserted", exc
         self.log.append(
             result.text,
             raw_text=result.raw_text,
@@ -328,8 +343,12 @@ class DictationApp:
             decode_seconds=result.decode_seconds,
             speed=result.speed,
             method=method,
+            trigger=trigger,
         )
         self.utterances += 1
+        if failure is not None:
+            self._status("error", f"text not inserted: {failure}")
+            return
         self._status(
             "ready",
             f"{len(result.text)} chars, {result.decode_seconds:.2f}s "

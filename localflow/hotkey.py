@@ -37,7 +37,7 @@ LLKHF_INJECTED = 0x10
 # Our own message, asking the hook thread to tear the hook down and install a
 # fresh one. A hook can only be installed and removed from the thread that owns
 # it, so a reinstall has to be posted there rather than called across threads.
-WM_REHOOK = 0x0400 + 17  # WM_APP + 17
+WM_REHOOK = 0x0400 + 17  # WM_USER + 17
 
 HC_ACTION = 0
 

@@ -80,6 +80,7 @@ if written:
     body = written[0].read_text(encoding="utf-8")
     check("transcript contains the text", "quick brown fox" in body.lower())
     check("transcript records timing", "decode" in body and "x)" in body)
+    check("transcript records what started it", "| hotkey" in body)
 
 check("final status is ready", statuses and statuses[-1][0] == "ready",
       f"({statuses[-1] if statuses else 'none'})")
@@ -91,6 +92,19 @@ before = application.utterances
 application._handle(np.zeros(SAMPLE_RATE * 2, dtype=np.float32))
 check("silence injects nothing", len(injected) == 1)
 check("silence adds no utterance", application.utterances == before)
+
+# Windows can refuse the keystrokes. The words must still reach the transcript,
+# or a long dictation is simply gone.
+def refuse(text: str, **_kwargs) -> str:
+    raise OSError("SendInput sent 0/2 events")
+
+
+app_module.inject.inject = refuse  # type: ignore[assignment]
+application._handle(clip, "wake 0.71")
+body = written[0].read_text(encoding="utf-8")
+check("text that could not be typed is still in the transcript",
+      body.lower().count("quick brown fox") == 2 and "not inserted | wake 0.71" in body)
+check("and the failure is reported", statuses[-1][0] == "error", f"({statuses[-1]})")
 
 print(f"\n{'all wiring checks passed' if not failures else f'{failures} check(s) failed'}")
 print(f"(temp transcripts: {tmpdir})")

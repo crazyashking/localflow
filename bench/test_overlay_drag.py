@@ -105,6 +105,26 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a save with nothing changed rewrites nothing",
           again["glow_sweep_from"] == "top", f"(got {again['glow_sweep_from']!r})")
 
+    # One missing comma in a hand edit. The app starts on defaults and says so,
+    # and dragging the capsule used to replace the whole file with them.
+    broken = '{"glow_sweep_from": "top" "language": "de"}'
+    settings_file.write_text(broken, encoding="utf-8")
+    fallback = Settings.load(settings_file)
+    check("a broken file falls back to defaults", fallback.language == DEFAULTS["language"])
+    fallback.set(overlay_x=1, overlay_y=2)
+    try:
+        fallback.save(settings_file)
+        refused = False
+    except OSError:
+        refused = True
+    check("and saving a position does not overwrite it",
+          refused and settings_file.read_text(encoding="utf-8") == broken)
+
+    # What `Set-Content -Encoding utf8` writes from Windows PowerShell.
+    settings_file.write_text('{"language": "de"}', encoding="utf-8-sig")
+    check("a byte order mark is not mistaken for a broken file",
+          Settings.load(settings_file).language == "de")
+
 overlay = WaveOverlay(
     get_level=lambda: 0.0,
     opacity=DEFAULTS["overlay_opacity"],

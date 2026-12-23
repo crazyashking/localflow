@@ -31,6 +31,9 @@ class TranscriptLog:
         # silent 0x in the transcript instead of an error.
         speed: float,
         method: str = "",
+        # What started the recording: "hotkey", or "wake" with its score. The
+        # score is what wake_threshold gets tuned from when it fires on its own.
+        trigger: str = "hotkey",
     ) -> Path | None:
         if not self.enabled or not text.strip():
             return None
@@ -46,7 +49,7 @@ class TranscriptLog:
         lines.append(f"\n## {now:%H:%M:%S}\n")
         lines.append(
             f"`{profile}` | {audio_seconds:.1f}s audio | "
-            f"{decode_seconds:.2f}s decode ({speed:.0f}x) | {method}\n"
+            f"{decode_seconds:.2f}s decode ({speed:.0f}x) | {method} | {trigger}\n"
         )
         lines.append(f"\n{text.strip()}\n")
         if raw_text.strip() and raw_text.strip() != text.strip():
