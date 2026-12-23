@@ -1,130 +1,75 @@
 # Training a wake word
 
-The app ships with "hey flow", trained here and committed at
-`models/wake/custom/hey_flow.onnx`, plus openWakeWord's pretrained phrases
-(`hey_jarvis`, `alexa`, `hey_mycroft`). This directory is how a phrase that
-nobody has trained yet gets made, and it is entirely separate from running
-LocalFlow: nothing here is imported by the app, and none of it is needed to use
-dictation.
+This is how `models/wake/custom/hey_flow.onnx` was made, and how to make one for
+another phrase. The app does not need any of it.
 
-Everything below is the exact recipe that produced the shipped model. Running it
-again with `configs/hey_flow.yml` reproduces it.
+It takes an NVIDIA GPU, about 30 GB of disk, and its own virtualenv, because the
+training packages conflict with the versions the app is pinned to. Those packages
+and downloads are not pinned, so a second run will not give exactly the same model.
 
-## Why this has its own virtualenv
+## Steps
 
-The training stack pulls in torch, torchaudio, speechbrain, audiomentations and
-their trees, and it wants a different numpy than the app is pinned to. The
-whole point of the app's `requirements.txt` is that 42 packages install to an
-exact SHA256 and nothing else comes along. Installing a training stack into it
-would end that, for a capability the app never uses at runtime.
+1. **Set up.** This installs the packages and downloads the data:
 
-So: `training/.venv` for this, `.venv` for the app. They never meet.
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File training\setup.ps1 -Full
+   ```
 
-## What you need before starting
+2. **Describe the phrase.** Copy `configs/hey_flow.yml` to `configs/my_phrase.yml` and change
+   `target_phrase`, `model_name` and `custom_negative_phrases`. The last one lists
+   ordinary speech that sounds like the phrase, for the model to reject.
 
-| input | what it is | size |
+3. **Train.** Use `train.py`, which patches openWakeWord's trainer to run on
+   Windows:
+
+   ```powershell
+   training\.venv\Scripts\python.exe training\train.py `
+       --training_config training\configs\my_phrase.yml `
+       --generate_clips --augment_clips --train_model
+   ```
+
+   This speaks the phrase in many synthetic voices, mixes in echo and background
+   noise, and fits the model on the result.
+
+4. **Install it.** Copy `training/output/my_phrase.onnx` to `models/wake/custom/`
+   and set it in `settings.json`:
+
+   ```json
+   { "wake_word": true, "wake_phrase": "my_phrase" }
+   ```
+
+5. **Measure it.** First with the clips held back from training, then in your own
+   room for an hour without saying the phrase:
+
+   ```powershell
+   .\.venv\Scripts\python.exe training\evaluate.py my_phrase
+   .\.venv\Scripts\python.exe tools\wake_meter.py --phrase my_phrase --minutes 60
+   ```
+
+## The data
+
+| what | used for | size |
 |---|---|---|
-| `piper-sample-generator` | GitHub clone plus a voice checkpoint. Synthesises the positive clips, since nobody is recording 30,000 examples by hand. | ~1 GB |
-| negative features | openWakeWord's precomputed features over ~2,000 hours of general audio. Teaches the model what the phrase is *not*, which is most of the work. | tens of GB |
-| room impulse responses | Real room acoustics, convolved onto the clean synthetic clips. | ~1 GB |
-| background audio | Noise and music mixed in during augmentation. AudioSet ships as parquet now, so `prepare_background.py` extracts the audio to 16 kHz WAVs first. | ~3 GB |
-| false-positive validation | Hours of speech that must never trigger the model. This is what `target_false_positives_per_hour` is scored against. | several GB |
+| [piper-sample-generator](https://github.com/rhasspy/piper-sample-generator) | speaking the phrase | 0.2 GB |
+| [openWakeWord features](https://huggingface.co/datasets/davidscripka/openwakeword_features) | 2,000 hours of audio without the phrase | 17 GB |
+| [MIT impulse responses](https://huggingface.co/datasets/davidscripka/MIT_environmental_impulse_responses) | room echo | 10 MB |
+| [AudioSet](https://huggingface.co/datasets/agkphysics/AudioSet) | background noise | 3 GB |
 
-Everything except the configs and `adapter/` is gitignored.
+Check the licences before using a model commercially. The openWakeWord features
+are CC BY-NC-SA 4.0.
 
-## The adapter, and why it exists
+## How "hey flow" measures
 
-`training/adapter/generate_samples.py` is copied into the generator clone by
-`setup.ps1`. openWakeWord's trainer hardcodes
+From `evaluate.py`, with 500 clips of the phrase, 500 of similar phrases, and 10.7
+hours of other audio:
 
-```python
-sys.path.insert(0, os.path.abspath(config["piper_sample_generator_path"]))
-from generate_samples import generate_samples
-```
+| `wake_threshold` | detected | similar phrases accepted | false starts |
+|---|---|---|---|
+| 0.5 | 99.4% | 1.8% | 5 |
+| **0.6** (default) | 99.2% | 1.4% | 4 |
+| 0.7 | 98.8% | 1.2% | 3 |
+| 0.8 | 98.4% | 1.2% | 1 |
 
-which matches dscripka's fork, not the current upstream package. The adapter
-bridges the two and, importantly, resamples the output from the voice's native
-22050 Hz down to 16 kHz. `augment_clips` raises `ValueError` on anything that
-is not already 16 kHz and does no conversion of its own, so without the adapter
-the pipeline dies the moment generation finishes. It lives outside the clone
-because the clone is gitignored.
-
-## The pipeline
-
-Four stages, run as flags on one command:
-
-```powershell
-training\.venv\Scripts\python.exe training\train.py `
-    --training_config training\configs\hey_flow.yml `
-    --generate_clips --augment_clips --train_model
-```
-
-Use `training\train.py`, not `-m openwakeword.train`. openWakeWord 0.6.0 was
-written against older versions of its own dependencies and cannot finish a run
-on Windows without six patches: speechbrain's lazy modules break torch's op
-registration, torchaudio no longer decodes anything without FFmpeg, `trim_mmap`
-unlinks a file it still has mapped, the training dataloader ships lambdas to
-spawned workers, the ONNX export splits weights into a sibling file, and the
-phonemizer checkpoint will not load under torch's current default. Each is
-documented at the point it is applied.
-
-1. **generate_clips** synthesises the positive examples across many voices,
-   speeds and pitches. The long stage, and the one that uses the GPU.
-2. **augment_clips** convolves room impulse responses and mixes background
-   noise over them. Skipping this produces a model that works perfectly on
-   clean audio and falls apart next to a desk fan.
-3. **compute features** turns audio into the melspectrogram and embedding
-   representation the classifier actually sees.
-4. **train_model** fits the classifier head and exports ONNX.
-
-## Installing the trained model
-
-Drop the exported `.onnx` into `models/wake/custom/` and point `wake_phrase` at
-its name in `settings.json`:
-
-```json
-{ "wake_word": true, "wake_phrase": "my_phrase" }
-```
-
-`localflow/wake.py` resolves an unknown phrase against that directory. A model
-trained here carries no pinned digest, unlike the downloaded ones, because
-there is no upstream release for it to be checked against.
-
-`.gitignore` excludes `models/` with a single exception for `hey_flow.onnx`, so
-a phrase you train stays local unless you un-ignore it yourself.
-
-## Measuring it, which is the part that matters
-
-A wake word is only as good as its false-accept rate, and a model that scores
-well on its own validation split can still fire twice an hour in your actual
-room. Measure it where it will be used:
-
-```powershell
-.\.venv\Scripts\python.exe bench\demo_wake.py --minutes 60 --phrase hey_flow
-```
-
-Leave it running through a normal working hour without ever saying the phrase.
-Anything it reports is a false accept. Only a number from that run belongs in
-the main README.
-
-## The two phrases here, and which one shipped
-
-`hey_flow.yml` is the phrase that shipped. `hey_localflow.yml` was the control.
-
-"hey flow" is two syllables and "flow" is a common word with a very common
-vowel shape, so it sits near "hello", "hey Joe" and "cash flow". "hey
-localflow" is four syllables and much further from ordinary English. Rather
-than settle that by argument, both were trained on identical settings and
-measured on identical audio.
-
-"hey localflow" won on the numbers, detecting 81.4% at 0.09 false accepts per
-hour where "hey flow" detected 69.7% at the same rate. The full table is in the
-main README. "hey flow" shipped anyway: two syllables is easier to say a hundred
-times a day, the gap closes at a threshold you can actually pick, and one
-default that is known to work beats two that need choosing between. Only
-`hey_flow.onnx` is committed. Both configs are kept, so training the other one
-is a single command.
-
-The confusables for each phrase are listed in `custom_negative_phrases` in its
-config. That list is the direct fix for the problem above: every entry is
-something the model is explicitly taught to reject.
+The clips are synthetic voices like the ones it was trained on, so expect less from
+real people. In an informal test at 0.8, it worked every time for the person who
+tuned it and never for four others, which is why the default is 0.6.

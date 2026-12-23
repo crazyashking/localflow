@@ -1,18 +1,4 @@
-"""Turn the AudioSet parquet shards into 16 kHz WAV files for augmentation.
-
-openWakeWord's notebook points at `data/bal_train09.tar`, a tar of audio files.
-That URL now returns HTTP 404: the dataset was reconverted to parquet, so the
-audio arrives as bytes inside a column and `torch_audiomentations` sees no
-audio files at all and raises
-
-    EmptyPathException: There are no supported audio files found.
-
-This script extracts the audio back out. Sixteen kHz mono, matching the rate
-the rest of the pipeline works at.
-
-One old tar shard held roughly 2,200 clips. The parquet shards hold 500 each,
-so five of them is the closest equivalent to what the notebook used.
-"""
+"""Turn AudioSet's parquet files into the 16 kHz WAV files augmentation needs."""
 
 import argparse
 import io
@@ -33,8 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "training" / "data" / "background"
 WAV_DIR = DATA / "wav"
 
-# video_id comes from YouTube and can start with a dash or hold anything, so it
-# is not safe to use as a filename unchanged.
+# YouTube ids can hold characters that are not safe in a file name.
 UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
 
@@ -62,10 +47,10 @@ def extract_shard(shard: str) -> int:
                 continue
             audio, sr = sf.read(io.BytesIO(row["audio"]["bytes"]), dtype="float32", always_2d=True)
             mono = _to_target_sr(audio.mean(axis=1), sr)
-            peak = np.abs(mono).max()
-            if peak == 0:
-                continue  # a handful of AudioSet clips are pure silence
-            sf.write(out, (mono * 32767).astype(np.int16), TARGET_SR)
+            if not mono.any():
+                continue  # a few AudioSet clips are pure silence
+            # Resampling can overshoot 1.0, which would wrap around in 16 bits.
+            sf.write(out, (np.clip(mono, -1.0, 1.0) * 32767).astype(np.int16), TARGET_SR)
             written += 1
     return written
 
@@ -87,7 +72,6 @@ def main() -> None:
     seconds = sum(sf.info(f).duration for f in files)
     size = sum(f.stat().st_size for f in files) / 2**30
     print(f"\n{len(files)} wav files ({total} new), {seconds / 3600:.1f} hours, {size:.2f} GiB")
-    print(f"point background_paths at {WAV_DIR.relative_to(ROOT).as_posix()}")
 
 
 if __name__ == "__main__":
