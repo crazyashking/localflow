@@ -1,33 +1,6 @@
-# LocalFlow pinned dependencies, CPU only.
+# Everything LocalFlow needs, for CPython 3.14 on 64-bit Windows.
 #
-# Install ONLY with:
 #   pip install -r requirements-cpu.txt --require-hashes --only-binary=:all:
-#
-# This is requirements.txt without nvidia-cublas-cu12, nvidia-cuda-nvrtc-cu12
-# and nvidia-cudnn-cu12, which together are about 2 GB of CUDA libraries that a
-# machine with no NVIDIA card will never load. Every other pin is identical, to
-# the same hash, so the two files cannot drift in what they install.
-#
-# CTranslate2 ships one wheel that does both devices, so nothing here is a
-# CPU-specific build. It simply never resolves the CUDA libraries, and
-# localflow/models.py sends inference to the CPU when it finds them missing.
-#
-# Dropping either flag changes what pip is allowed to install. See
-# "Dependencies and supply-chain handling" in README.md for what each one stops.
-#
-# Nine of these belong to the wake word (openwakeword and its tree). It is the
-# only engine considered that needs no account, no access key, and no license
-# check, which is what keeps the offline claim true. Porcupine scores better on
-# false accepts and costs five fewer packages, and it was rejected because
-# validating a licence over the network to use your own dictation tool
-# contradicts the entire point of this project.
-#
-# scikit-learn, scipy, joblib, threadpoolctl and narwhals are pulled in by
-# openwakeword's install metadata rather than by anything LocalFlow calls. They
-# are pinned anyway, because --require-hashes refuses to install a tree with an
-# unpinned member, and an unpinned member is exactly the hole the flag exists
-# to close. onnxruntime was already here: faster-whisper runs Silero VAD on it,
-# so the wake word's inference runtime costs nothing new.
 
 anyio==4.14.2 --hash=sha256:9f505dda5ac9f0c8309b5e8bd445a8c2bf7246f3ce950121e45ea15bc41d1494
 av==18.0.0 --hash=sha256:aaf4d354d2beaa6651e4f92e54409a578bde64f79c0beef9a30b388d06f7c629
@@ -61,7 +34,6 @@ requests==2.34.2 --hash=sha256:2a0d60c172f83ac6ab31e4554906c0f3b3588d37b5cb939b1
 scikit-learn==1.9.0 --hash=sha256:64fa347efc1c839c487433e40c5144d38c336e8a2b59c81aa8660373945c2673
 scipy==1.18.0 --hash=sha256:2d8bbdc6c817f5b4006a54d799d4f5bab6f910193cbb9a1ff310833d4d270f61
 setuptools==83.0.0 --hash=sha256:29b23c360f22f414dc7336bb39178cc7bcbf6021ed2733cde173f09dba19abb3
-six==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274
 sounddevice==0.5.5 --hash=sha256:cfc6b2c49fb7f555591c78cb8ecf48d6a637fd5b6e1db5fec6ed9365d64b3519
 threadpoolctl==3.6.0 --hash=sha256:43a0b8fd5a2928500110039e43a5eed8480b918967083ea48dc3ab9f13c4a7fb
 tokenizers==0.23.1 --hash=sha256:e7bfaf995c1bdbbd21d13539decb6650967013759318627d85daeb7881af16b7

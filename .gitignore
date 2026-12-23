@@ -1,41 +1,21 @@
 .venv/
 __pycache__/
-*.pyc
+.pytest_cache/
+.ruff_cache/
+.claude/
+.vscode/
+.idea/
+AGENTS.md
+CLAUDE.md
+
 settings.json
-# Downloaded model weights, with one exception: the wake word this project
-# trained. It is 215 KB, it has no upstream to download it from, and without it
-# a fresh clone cannot use the phrase the default settings point at. The
-# openWakeWord assets alongside it stay ignored, because those are downloaded
-# and checked against a pinned digest at startup.
-#
-# Every level has to be re-included by hand. Git will not look inside an
-# excluded directory, so a bare "!models/wake/custom/hey_flow.onnx" under
-# "models/" never matches anything.
-models/*
-!models/wake/
+
+# Downloaded models, except the wake word trained for this project
 models/wake/*
 !models/wake/custom/
 models/wake/custom/*
 !models/wake/custom/hey_flow.onnx
-.ruff_cache/
 
-# Editor and agent local state. Named here rather than left to a machine's
-# global ignore file, so a clone on any machine keeps it out of a commit.
-.claude/
-.vscode/
-.idea/
-
-# Wake word training. The configs are committed because they are how the
-# models were made and are worth reading; the venv, the tens of GB of training
-# data, the cloned generator, and the intermediate output are not.
-training/.venv/
 training/data/
 training/output/
 training/piper-sample-generator/
-
-# Agent instruction files. Local notes about how to work on this repo, which
-# say nothing a reader of the project needs and are not mine to publish for
-# whoever wrote them. These lived in .git/info/exclude, which is not committed,
-# so a second clone would not have ignored them.
-AGENTS.md
-CLAUDE.md
