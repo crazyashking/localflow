@@ -10,6 +10,7 @@ models.py. Nothing here assumes a GPU.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -22,6 +23,8 @@ from . import cuda
 cuda.init()
 
 from faster_whisper import WhisperModel  # noqa: E402
+from faster_whisper.transcribe import Segment, Word  # noqa: E402
+from faster_whisper.vad import VadOptions, get_speech_timestamps  # noqa: E402
 
 from . import models  # noqa: E402
 
@@ -144,27 +147,8 @@ class Transcriber:
 
         audio_seconds = len(audio) / models.SAMPLE_RATE
         t0 = time.perf_counter()
-
-        segments, _info = self._model.transcribe(
-            audio,
-            language=self.language,
-            beam_size=beam_size,
-            # Silero VAD trims leading and trailing silence, which is the
-            # single biggest reduction in hallucinated output.
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
-            # Prevents the decoder from looping on its own previous output,
-            # which is how Whisper produces repeated-phrase degeneration.
-            condition_on_previous_text=False,
-            no_speech_threshold=0.6,
-            log_prob_threshold=-1.0,
-        )
-
-        parts = [s.text.strip() for s in segments]
-        parts = [p for p in parts if p]
+        raw = " ".join(self._decode_all(audio, beam_size))
         decode_seconds = time.perf_counter() - t0
-
-        raw = " ".join(parts).strip()
         text, dropped = _strip_artifacts(raw, audio_seconds)
 
         return Transcription(
@@ -174,6 +158,155 @@ class Transcriber:
             decode_seconds=decode_seconds,
             dropped_artifact=dropped,
         )
+
+    def _decode_all(self, audio: np.ndarray, beam_size: int) -> list[str]:
+        """Decode audio of any length, one prompted window at a time.
+
+        faster-whisper drops initial_prompt after the first 30s window, and
+        without a prompt long dictation comes back nearly unpunctuated. So long
+        audio is cut into windows here and each one gets its own prompt.
+
+        Whisper ends whatever it is given with a full stop, so where a window
+        is cut decides whether a stop lands mid-sentence. Each window therefore
+        keeps its text only up to the last sentence it finished, and the next
+        window starts at the pause after that sentence.
+        """
+        parts: list[str] = []
+        start = 0
+        pauses = _pauses(audio) if len(audio) > CHUNK_SAMPLES else []
+
+        while len(audio) - start > CHUNK_SAMPLES:
+            inside = [p for p in pauses if start < p <= start + CHUNK_SAMPLES]
+            end = inside[-1] if inside else start + CHUNK_SAMPLES
+            segments = self._decode(audio[start:end], beam_size, parts, words=True)
+            words = [word for segment in segments for word in segment.words or []]
+            kept, next_start = _finished_sentences(words, inside, start)
+            if next_start is None:
+                text, start = _join(segments), end
+            else:
+                text, start = "".join(w.word for w in words[:kept]).strip(), next_start
+            if text:
+                parts.append(text)
+
+        if text := _join(self._decode(audio[start:], beam_size, parts)):
+            parts.append(text)
+        return parts
+
+    def _decode(
+        self, audio: np.ndarray, beam_size: int, previous: list[str], *, words: bool = False
+    ) -> list[Segment]:
+        """Decode one window, prompted with the style and the text before it."""
+        prompt = _prompt_for(previous)
+        segments = self._run_model(audio, beam_size, prompt, words)
+        # Handed near-silence, Whisper sometimes returns its prompt as if it
+        # had been spoken. Decoding again without one settles it: words that
+        # were really said come back, and an echo does not.
+        if _echoes(_join(segments), prompt):
+            segments = self._run_model(audio, beam_size, None, words)
+        return segments
+
+    def _run_model(
+        self, audio: np.ndarray, beam_size: int, prompt: str | None, words: bool
+    ) -> list[Segment]:
+        assert self._model is not None
+        segments, _info = self._model.transcribe(
+            audio,
+            language=self.language,
+            beam_size=beam_size,
+            # Silero VAD trims leading and trailing silence, which is the
+            # single biggest reduction in hallucinated output.
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": MIN_PAUSE_MS},
+            # Prevents the decoder from looping on its own previous output,
+            # which is how Whisper produces repeated-phrase degeneration.
+            condition_on_previous_text=False,
+            initial_prompt=prompt,
+            word_timestamps=words,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+        )
+        return list(segments)
+
+
+# Whisper copies the style of its prompt. With none it often drops into the
+# unpunctuated style of casual captions, and fast speech makes that more
+# likely. One plainly punctuated line is enough to set the style, and it is
+# generic because the model borrows vocabulary from the prompt too. It must not
+# open with a greeting: the tail of "hey flow" at the start of a recording then
+# comes out as "Hello" three times as often.
+STYLE_PROMPT = "The plan is simple, and it works. Here is why, in short."
+
+# How much earlier text goes into the next prompt, for casing and names.
+CONTEXT_CHARS = 200
+
+# A window has to fit in Whisper's 30s or the prompt covers only its start.
+CHUNK_SAMPLES = 25 * models.SAMPLE_RATE
+
+# Silence long enough to count as a pause, for the VAD and for cutting windows.
+MIN_PAUSE_MS = 300
+
+# How far a word's estimated end may sit from the pause it is matched to.
+PAUSE_SNAP_SAMPLES = int(0.6 * models.SAMPLE_RATE)
+
+# A result this short that shares this many words in a row with its prompt is
+# treated as a possible echo.
+ECHO_MAX_WORDS = 12
+ECHO_RUN = 3
+
+
+def _join(segments: list[Segment]) -> str:
+    return " ".join(t for s in segments if (t := s.text.strip()))
+
+
+def _prompt_for(previous: list[str]) -> str:
+    tail = " ".join(previous)[-CONTEXT_CHARS:]
+    # Start the carried text on a word boundary rather than mid-word.
+    return f"{STYLE_PROMPT} {tail.partition(' ')[2]}".strip()
+
+
+def _echoes(text: str, prompt: str) -> bool:
+    """True when a short result shares a run of words with its own prompt.
+
+    Loose on purpose. A false alarm costs one extra decode of a short clip,
+    and a missed echo types a sentence nobody said.
+    """
+    said = re.findall(r"[\w']+", text.lower())
+    given = re.findall(r"[\w']+", prompt.lower())
+    if len(said) > ECHO_MAX_WORDS:
+        return False
+    runs = {tuple(given[i:i + ECHO_RUN]) for i in range(len(given) - ECHO_RUN + 1)}
+    return any(tuple(said[i:i + ECHO_RUN]) in runs for i in range(len(said) - ECHO_RUN + 1))
+
+
+def _pauses(audio: np.ndarray) -> list[int]:
+    """The sample in the middle of every gap between stretches of speech."""
+    speech = get_speech_timestamps(
+        audio,
+        VadOptions(
+            min_silence_duration_ms=MIN_PAUSE_MS,
+            max_speech_duration_s=CHUNK_SAMPLES / models.SAMPLE_RATE,
+        ),
+    )
+    return [(a["end"] + b["start"]) // 2 for a, b in zip(speech, speech[1:], strict=False)]
+
+
+def _finished_sentences(
+    words: list[Word], pauses: list[int], offset: int
+) -> tuple[int, int | None]:
+    """How many words to keep from a window, and the sample to resume from.
+
+    Looks backwards for a word that ends a sentence and sits next to a real
+    pause. None means there was not one, so the whole window is kept.
+    """
+    for i in range(len(words) - 2, -1, -1):
+        word = words[i].word.strip()
+        if not word.endswith((".", "?", "!")) or word.endswith("..."):
+            continue
+        gap = offset + int((words[i].end + words[i + 1].start) / 2 * models.SAMPLE_RATE)
+        nearest = min(pauses, key=lambda p: abs(p - gap), default=None)
+        if nearest is not None and abs(nearest - gap) < PAUSE_SNAP_SAMPLES:
+            return i + 1, nearest
+    return len(words), None
 
 
 def _strip_artifacts(text: str, audio_seconds: float) -> tuple[str, bool]:
