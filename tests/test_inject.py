@@ -83,7 +83,7 @@ def test_types_when_pasting_fails(monkeypatch, used, capsys):
 def test_a_failed_clipboard_write_gives_the_old_text_back(monkeypatch, sent):
     held = ["mine"]
 
-    def write(text):
+    def write(text, **_):
         held[0] = None  # Windows wants the clipboard emptied before each write
         if text == "dictated":
             raise OSError("write refused")
@@ -103,7 +103,7 @@ def test_a_failed_clipboard_write_gives_the_old_text_back(monkeypatch, sent):
 def test_a_locked_clipboard_is_left_to_whoever_holds_it(monkeypatch, sent):
     writes = []
 
-    def locked(text):
+    def locked(text, **_):
         writes.append(text)
         raise OSError("clipboard is locked")
 
@@ -168,15 +168,24 @@ def test_pasting_puts_the_clipboard_back(clipboard, monkeypatch, before):
 
 
 @pytest.mark.desktop
-def test_dictated_text_stays_out_of_clipboard_history(clipboard, monkeypatch):
-    private = win32clipboard.RegisterClipboardFormat(inject.NOT_IN_HISTORY)
-    marked = []
-    monkeypatch.setattr(inject, "send", lambda _: marked.append(
-        win32clipboard.IsClipboardFormatAvailable(private)
-    ))
+def test_only_dictated_text_goes_in_clipboard_history(clipboard, monkeypatch):
+    def markers():
+        return [
+            bool(win32clipboard.IsClipboardFormatAvailable(
+                win32clipboard.RegisterClipboardFormat(name)
+            ))
+            for name in (inject.NOT_IN_HISTORY, inject.CLOUD_UPLOAD)
+        ]
+
+    inject.set_clipboard("mine")
+    during = []
+    monkeypatch.setattr(
+        inject, "send", lambda _: during.append((markers(), inject.clipboard_is_restorable()))
+    )
     inject.paste_text("dictated", restore_delay=0)
-    assert marked == [True]
-    assert inject.clipboard_is_restorable()  # the marker does not block the next paste
+    assert during == [([False, True], True)]  # neither marker blocks the next paste
+    assert markers() == [True, False]
+    assert inject.clipboard_is_restorable()
 
 
 @pytest.mark.desktop

@@ -36,6 +36,8 @@ TEXT_FORMATS = {
 }
 # Keeps text out of Windows clipboard history, and off the user's other devices.
 NOT_IN_HISTORY = "ExcludeClipboardContentFromMonitorProcessing"
+# With a zero in it, keeps text off those devices and still allows it in history.
+CLOUD_UPLOAD = "CanUploadToCloudClipboard"
 
 # Office, Explorer and .NET apps add these to a plain text copy. They hold no
 # content of their own. Their ids differ per session, so they are matched by name.
@@ -46,6 +48,7 @@ BOOKKEEPING_FORMATS = {
     "Link Source Descriptor",
     "Preferred DropEffect",
     NOT_IN_HISTORY,
+    CLOUD_UPLOAD,
 }
 
 
@@ -122,10 +125,13 @@ def paste_text(text: str, restore_delay: float = 0.35) -> None:
 
     The target app reads the clipboard some time after Ctrl+V arrives. Restoring
     before it does pastes the old contents, and Electron apps are slow to read.
+    Clipboard history needs the delay too: it missed text held for 0.2 seconds.
+
+    The old text goes back marked as private, or history would list it twice.
     """
     previous = get_clipboard()
     try:
-        set_clipboard(text)
+        set_clipboard(text, in_history=True)
     except OSError:
         # Only if it got as far as emptying the clipboard. Otherwise what is there
         # now belongs to the user.
@@ -189,14 +195,16 @@ def get_clipboard() -> str | None:
     return None
 
 
-def set_clipboard(text: str | None) -> None:
+def set_clipboard(text: str | None, in_history: bool = False) -> None:
     """Replace the clipboard with text, or empty it."""
     with open_clipboard():
         win32clipboard.EmptyClipboard()
         if text is not None:
             win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-            private = win32clipboard.RegisterClipboardFormat(NOT_IN_HISTORY)
-            win32clipboard.SetClipboardData(private, b"\0")
+            marker = CLOUD_UPLOAD if in_history else NOT_IN_HISTORY
+            win32clipboard.SetClipboardData(
+                win32clipboard.RegisterClipboardFormat(marker), bytes(4)
+            )
 
 
 def clipboard_is_restorable() -> bool:

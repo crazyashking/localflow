@@ -176,8 +176,11 @@ pinned to an exact commit, and the wake word models from GitHub, checked against
 SHA256 digests.
 
 The keyboard hook sees every key press, which is how it knows when you let go. It compares
-each one with your hotkey and does not store or log any. Text that is pasted is kept out of
-Windows clipboard history.
+each one with your hotkey and does not store or log any.
+
+Text that is pasted (120 characters or more, by default) also appears in Windows clipboard
+history (Win+V) if you have that turned on, and is marked not to sync to your other devices.
+Ctrl+V still pastes whatever you copied last.
 
 To uninstall, set `start_on_login` to `false` and start LocalFlow once, then delete this
 folder, `%USERPROFILE%\Documents\LocalFlow`, and the folders with `faster-whisper` in
