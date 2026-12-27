@@ -106,6 +106,19 @@ class Transcriber:
             text = ""
         return Transcription(text, audio_seconds, decode_seconds)
 
+    def hear(self, audio: np.ndarray, prompt: str) -> str:
+        """What a couple of seconds of audio say, as fast as the model can tell."""
+        segments, _ = self._model.transcribe(
+            audio,
+            language="en",
+            beam_size=1,
+            temperature=0.0,
+            condition_on_previous_text=False,
+            initial_prompt=prompt,
+            without_timestamps=True,
+        )
+        return _join(list(segments))
+
     def _decode_all(self, audio: np.ndarray, beam_size: int) -> list[str]:
         """Decode audio of any length, one prompted window at a time.
 

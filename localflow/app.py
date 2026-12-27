@@ -24,7 +24,7 @@ from .history import TranscriptLog
 from .hotkey import HotkeyListener, key_name
 from .models import SAMPLE_RATE
 from .overlay import WaveOverlay
-from .wake import WakeListener, phrase_label
+from .wake import CHECKS, WakeListener, phrase_label
 
 ENDPOINT_POLL_S = 0.05
 
@@ -252,12 +252,47 @@ class DictationApp:
     # --- wake word --------------------------------------------------------
 
     def _on_wake(self) -> None:
+        if self.recorder.recording:
+            return
+        said = self.recorder.recent()
+        heard_at = time.monotonic()
+        # A GPU answers in 0.2s, so nothing shows until the phrase is confirmed. A
+        # CPU takes about 2s, so there the recording starts first and may be dropped.
+        check_first = self.transcriber.device.is_gpu
+        if check_first and not self._confirm_wake(said):
+            return
+        self._begin_wake_recording(time.monotonic() - heard_at)
+        if not check_first and not self._confirm_wake(said):
+            with self._lock:
+                if self._wake_active:  # neither the hotkey nor silence ended it yet
+                    self._wake_active = False
+                    self.recorder.end()
+                    self._finish("ready", "not the wake phrase")
+                    self.wake.unmute()
+
+    def _confirm_wake(self, said: np.ndarray) -> bool:
+        """Ask Whisper whether the wake phrase was really said."""
+        if not self.settings.wake_check or self.settings.wake_phrase not in CHECKS:
+            return True
+        prompt, expected = CHECKS[self.settings.wake_phrase]
+        try:
+            heard = self.transcriber.hear(said, prompt)
+        except Exception as exc:  # better a false start than a wake word that is dead
+            self.say(f"\n[wake] could not check the phrase: {exc!r}")
+            return True
+        if expected.search(heard):
+            return True
+        self.say(f'\n[wake] ignored, it sounded like "{heard}"')
+        self.wake.reject()
+        return False
+
+    def _begin_wake_recording(self, seconds_ago: float) -> None:
         with self._lock:
             if self.recorder.recording:
                 return
             # So that saying the phrase while dictating does nothing.
             self.wake.mute()
-            self.recorder.begin(preroll_seconds=self.settings.wake_preroll_seconds)
+            self.recorder.begin(self.settings.wake_preroll_seconds + seconds_ago)
             self._endpointer.reset(time.monotonic())
             self._wake_active = True
             if self.settings.wake_end_mode == "hotkey":

@@ -14,6 +14,7 @@ from localflow.app import DictationApp
 from localflow.asr import Transcription
 from localflow.audio import BLOCKSIZE
 from localflow.config import Settings
+from localflow.models import Device
 
 
 class FakeWakeModel:
@@ -34,7 +35,9 @@ class FakeDisplay:
 @pytest.fixture
 def make_app(tmp_path):
     def make(**settings):
-        settings = {"overlay": False, "glow": False, "wake_word": True} | settings
+        settings = {
+            "overlay": False, "glow": False, "wake_word": True, "wake_check": False,
+        } | settings
         app = DictationApp(
             Settings(transcript_dir=str(tmp_path), device="cpu", **settings), on_status=None
         )
@@ -208,13 +211,83 @@ def test_silence_and_the_hotkey_together_end_a_recording_once(make_app, monkeypa
     assert len(recorded) == 1
 
 
+@pytest.fixture
+def checked_app(make_app, monkeypatch):
+    """An app whose Whisper hears whatever the test says it does."""
+    def make(heard, gpu, during=lambda app: None):
+        app = make_app(wake_check=True, wake_preroll_seconds=0.3)
+        monkeypatch.setattr(app.transcriber, "device", Device("cuda" if gpu else "cpu", ""))
+
+        def hear(audio, _prompt):
+            during(app)
+            if isinstance(heard, Exception):
+                raise heard
+            return heard
+
+        monkeypatch.setattr(app.transcriber, "hear", hear)
+        return app
+    return make
+
+
+@pytest.mark.parametrize("gpu", [True, False])
+@pytest.mark.parametrize(("heard", "wakes"), [
+    ("Hey flow.", True), ("Hey, Flo!", True), ("hey flow, write this", True),
+    ("Hey plow.", False), ("Hey glow.", False), ("Hey floor.", False),
+    ("workflow", False), ("the flow", False), ("", False), (RuntimeError("no memory"), True),
+])
+def test_only_the_phrase_itself_wakes_it(checked_app, heard, gpu, wakes):
+    app = checked_app(heard, gpu)
+    app._on_wake()
+    assert app.recorder.recording == app._wake_active == app.wake._muted.is_set() == wakes
+    assert jobs(app) == []
+
+
+def test_a_sound_alike_shows_nothing_on_a_gpu(checked_app):
+    app = checked_app("Hey plow.", gpu=True)
+    app.wake._trigger._blocked_until = float("inf")
+    app._on_wake()
+    assert printed(app) == ['\n[wake] ignored, it sounded like "Hey plow."']
+    assert app.wake._trigger._blocked_until == 0  # so "hey flow" works straight after
+
+
+def test_words_said_during_the_check_are_kept(checked_app, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(app_module.time, "monotonic", lambda: clock[0])
+
+    def during(app):
+        feed(app.recorder, 10)
+        clock[0] += 10 * BLOCKSIZE / 16000
+
+    app = checked_app("Hey flow.", True, during)
+    feed(app.recorder, 20)
+    app._on_wake()
+    assert len(app.recorder.end()) // BLOCKSIZE == 15  # 0.3s before, and the 10 since
+
+
+def test_a_hotkey_recording_started_during_the_check_is_left_alone(checked_app):
+    app = checked_app("Hey flow.", True, during=lambda app: app._on_press())
+    app._on_wake()
+    assert app.recorder.recording
+    assert not app._wake_active
+
+
+def test_a_recording_ended_during_a_slow_check_is_still_typed(checked_app):
+    def during(app):
+        feed(app.recorder, 30)
+        app._on_press()
+
+    app = checked_app("Hey plow.", False, during)
+    app._on_wake()
+    assert len(jobs(app)) == 1
+
+
 def test_a_press_while_the_wake_word_is_starting_waits_for_it(make_app, monkeypatch):
     app = make_app(wake_end_mode="hotkey")
     begin = app.recorder.begin
     pressed = threading.Thread(target=app._on_press)
 
-    def slow_begin(**options):
-        begin(**options)
+    def slow_begin(preroll_seconds):
+        begin(preroll_seconds)
         pressed.start()
         time.sleep(0.1)
 

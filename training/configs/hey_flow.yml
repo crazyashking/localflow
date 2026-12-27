@@ -7,7 +7,8 @@ model_type: dnn
 layer_size: 32
 
 # Ordinary speech that sounds close to the phrase, which the model is taught to
-# reject. This is the setting to change if something keeps setting it off.
+# reject. The trainer speaks each line about once and fills the rest of n_samples with
+# similar words of its own, so a line only counts if it is repeated many times.
 custom_negative_phrases:
   - "hello"
   - "hello there"

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import queue
+import re
 import threading
 import time
 import urllib.request
@@ -33,6 +34,18 @@ PRETRAINED = {
     "hey_jarvis": "94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb",
     "alexa": "6ff566a01d12670e8d9e3c59da32651db1575d17272a601b7f8a39283dfbae3e",
     "hey_mycroft": "c2a311e8fa1338de89c31b3b46dc4dffd4af2f9a8d6ddead48893c2d301b1f18",
+}
+
+# The detector scores "hey plow" as high as "hey flow", so no threshold can tell
+# them apart, and Whisper can. Naming the rhymes in its prompt is what stops it
+# from hearing one as another. Other phrases have no such entry and are not checked.
+CHECKS = {
+    "hey_flow": (
+        # "Plo" is for people who rhyme "plow" with "go".
+        "Hey flow. Hey plo. Hey plow. Hey glow. Hey blow. Hey slow. Hey throw. Hey snow. "
+        "Hey low.",
+        re.compile(r"\bhey,? flo(w|e|h)?\b", re.IGNORECASE),
+    ),
 }
 
 FRAME_SAMPLES = 1280  # openWakeWord scores 80ms at a time
@@ -108,6 +121,10 @@ class Trigger:
     def reset(self) -> None:
         self._above = 0
 
+    def allow(self) -> None:
+        """End the debounce early."""
+        self._blocked_until = 0.0
+
     def update(self, score: float, now: float) -> bool:
         """Take one frame's score. True when the phrase was just said."""
         self._above = self._above + 1 if score >= self.threshold else 0
@@ -182,6 +199,10 @@ class WakeListener:
                     self.on_wake()
                 except Exception as exc:  # or the detector would stop for good
                     print(f"\n[wake] callback error: {exc!r}")
+
+    def reject(self) -> None:
+        """The last detection was wrong, so the real phrase may follow at once."""
+        self._trigger.allow()
 
     def mute(self) -> None:
         """Stop listening while a recording runs, and drop what is queued."""

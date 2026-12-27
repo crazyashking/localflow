@@ -58,11 +58,11 @@ def test_preroll_takes_only_the_most_recent_audio():
     assert clip[0] == pytest.approx(0.2)
 
 
-def test_preroll_is_about_a_second_at_most():
+def test_preroll_is_about_two_seconds_at_most():
     recorder = Recorder()
     feed(recorder, 500)
     recorder.begin(preroll_seconds=60)
-    assert len(recorder.end()) == PREROLL_BLOCKS * BLOCKSIZE <= SAMPLE_RATE
+    assert len(recorder.end()) == PREROLL_BLOCKS * BLOCKSIZE <= 2 * SAMPLE_RATE
 
 
 def test_preroll_never_reaches_past_the_previous_recording():

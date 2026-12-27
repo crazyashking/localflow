@@ -190,6 +190,17 @@ def test_phrase_label():
 
 
 @pytest.mark.model
+@pytest.mark.parametrize(("said", "confirmed"), [
+    ("hey flow", True), ("hey plow", False), ("hey plo", False), ("hey glow", False),
+    ("hey slow", False), ("hey blow", False), ("hey throw", False),
+])
+def test_whisper_tells_the_phrase_from_its_rhymes(transcriber, tmp_path, said, confirmed):
+    prompt, expected = wake.CHECKS["hey_flow"]
+    heard = transcriber.hear(speak(said, tmp_path / "said.wav"), prompt)
+    assert bool(expected.search(heard)) == confirmed, heard
+
+
+@pytest.mark.model
 @pytest.mark.parametrize(("said", "detections"), [
     ("hey flow", 1), ("hey there", 0), ("work flow", 0),
 ])

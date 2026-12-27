@@ -20,8 +20,9 @@ from .models import SAMPLE_RATE
 
 BLOCKSIZE = 1024  # 64ms
 
-# About a second of idle audio, so a wake word recording can start in the past.
-PREROLL_BLOCKS = SAMPLE_RATE // BLOCKSIZE
+# About two seconds of idle audio, so that a wake phrase can be checked and its
+# recording can start in the past.
+PREROLL_BLOCKS = 2 * SAMPLE_RATE // BLOCKSIZE
 
 # Applied to the meter level. Below 1.0 it lifts quiet speech off the floor.
 LEVEL_CURVE = 0.55
@@ -114,6 +115,11 @@ class Recorder:
                 self._frames.append(block)
             else:
                 self.hit_cap = True
+
+    def recent(self) -> np.ndarray:
+        """The idle audio held in memory, oldest first."""
+        with self._lock:
+            return np.concatenate([np.empty(0, dtype=np.float32), *self._preroll])
 
     def begin(self, preroll_seconds: float = 0.0) -> None:
         """Start recording, opening with the last preroll_seconds of idle audio."""

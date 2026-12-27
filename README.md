@@ -120,7 +120,8 @@ next time LocalFlow starts.
 | `wake_threshold` | `0.6` | How sure the detector has to be, from 0 to 1. |
 | `wake_patience` | `2` | For how many 80 ms frames in a row. |
 | `wake_debounce_seconds` | `3.0` | Pause before it can trigger again. |
-| `wake_preroll_seconds` | `0.3` | How far back the recording starts, up to 1 second. Raise it if your first word is cut off, lower it if "hey flow" shows up in the text. |
+| `wake_check` | `true` | Have Whisper confirm "hey flow", so that "hey plow" and "hey glow" do not start a recording. Takes 0.2 seconds on a GPU. |
+| `wake_preroll_seconds` | `0.3` | How far back the recording starts, up to 2 seconds. Raise it if your first word is cut off, lower it if "hey flow" shows up in the text. |
 | `wake_end_mode` | `"both"` | What ends the recording: `"silence"`, `"hotkey"` or `"both"`. |
 | `wake_endpoint_silence` | `2.0` | Seconds of silence that end it. |
 | **Capsule and glow** | | |
@@ -148,8 +149,9 @@ fix:
 - **Nothing appears.** Text goes to the window that has focus, so click into it first.
   Windows does not let a normal program type into one running as administrator.
 - **The wake word ignores you, or starts on its own.** Run the command below and say
-  the phrase to see your scores, then set `wake_threshold` just below them. A recording
-  that starts by itself is discarded if nobody speaks.
+  the phrase to see your scores, then set `wake_threshold` just below them. If the
+  LocalFlow window says it ignored a real "hey flow", set `wake_check` to `false`. A
+  recording that starts by itself is discarded if nobody speaks.
 
   ```powershell
   .\.venv\Scripts\python.exe tools\wake_meter.py
@@ -164,7 +166,7 @@ fix:
 
 Audio is processed in memory and never written to disk. The microphone stays open while
 LocalFlow runs, so that recording starts the moment you press the key. Between recordings
-only the last second is held in memory, or the last ten with the wake word on.
+only the last two seconds are held in memory, or the last ten with the wake word on.
 
 What you dictate is saved as plain text in the transcripts folder. Set `save_transcripts`
 to `false` to keep nothing.

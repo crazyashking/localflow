@@ -49,6 +49,7 @@ class Settings:
     wake_threshold: float = 0.6
     wake_patience: int = 2
     wake_debounce_seconds: float = 3.0
+    wake_check: bool = True
     # Long enough to catch the first word, short enough to miss the wake phrase,
     # which would otherwise be typed.
     wake_preroll_seconds: float = 0.3
