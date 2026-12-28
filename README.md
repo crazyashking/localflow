@@ -25,7 +25,14 @@ offline.
 
 ## Install
 
-In PowerShell, with Git and Python 3.14 installed:
+Open PowerShell. If you do not have Git and Python 3.14 yet, install them:
+
+```powershell
+winget install --id Git.Git -e
+winget install --id Python.Python.3.14 -e
+```
+
+Close PowerShell and open it again so that it finds them. Then download LocalFlow:
 
 ```powershell
 git clone https://github.com/crazyashking/localflow
@@ -56,7 +63,8 @@ To update later, run `git pull` and the install command again. Your settings are
 ```
 
 Click where you want the text, hold **Right Ctrl**, speak, and let go. To quit, close
-the console window.
+the console window. To start it again from a new PowerShell window, run `cd localflow`
+first, then the command above.
 
 | The capsule | means |
 |---|---|
@@ -69,9 +77,10 @@ Drag the capsule to move it. The glow uses the same colours:
 
 ![The glow around the screen edge turns pink with speech and amber while transcribing](docs/media/edge-glow.gif)
 
-**Wake word.** Set `"wake_word": true` in `settings.json`, restart, and say "hey flow".
-The recording ends after two seconds of silence, or when you tap the hotkey. If it
-ignores you, or starts on its own, see [Troubleshooting](#troubleshooting).
+**Wake word.** Quit LocalFlow and run `notepad settings.json`. Change `"wake_word"` to
+`true`, save, start LocalFlow again, and say "hey flow". The recording ends after two
+seconds of silence, or when you tap the hotkey. If it ignores you, or starts on its own,
+see [Troubleshooting](#troubleshooting).
 
 **Start with Windows.** Set `"start_on_login": true` and start LocalFlow once. It adds a
 shortcut to your Startup folder, and removes it when you set this back to `false`.
@@ -93,7 +102,7 @@ uses about 2.2 GB of video memory and 0.8 GB of RAM.
 ## Settings
 
 The first start creates `settings.json` in the project folder. Changes take effect the
-next time LocalFlow starts.
+next time LocalFlow starts. To edit it, run `notepad settings.json` in that folder.
 
 | setting | default | |
 |---|---|---|
