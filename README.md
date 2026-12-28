@@ -20,7 +20,7 @@ offline.
 | Windows | 10 or 11, 64-bit |
 | Python | 3.14, 64-bit. The pinned packages are built for this version. |
 | Visual C++ | The [redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist), which many PCs already have: `winget install Microsoft.VCRedist.2015+.x64` |
-| GPU | Optional: an NVIDIA RTX card with 4 GB, and driver 527 or newer |
+| GPU | Optional: an NVIDIA RTX card with 4 GB, and driver 528.33 or newer |
 | Disk | About 4.5 GB with a GPU, 1 GB without |
 
 ## Install
